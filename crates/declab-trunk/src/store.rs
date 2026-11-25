@@ -10,13 +10,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use declab_api::{GrantKind, TrunkAlias, TrunkGrant, TrunkIdentity, TrunkReport, TrunkStatus};
+use declab_api::{GrantKind, TrunkAlias, TrunkGrant, TrunkIdentity, TrunkReport, TrunkSignal, TrunkStatus};
 
 use crate::key::system_key;
-use crate::model::{CallEntry, SystemKey, SystemRecord};
+use crate::model::{CallEntry, SignalEntry, SystemKey, SystemRecord};
 
 /// Grants kept in the session call log.
 const HISTORY_MAX: usize = 2000;
+/// Control-channel messages kept in the session signalling log.
+const SIGNAL_MAX: usize = 5000;
 
 /// The running store: one [`SystemRecord`] per system key.
 #[derive(Default)]
@@ -24,6 +26,8 @@ pub struct TrunkStore {
     pub systems: BTreeMap<SystemKey, SystemRecord>,
     /// The session's call log, oldest first.
     pub history: Vec<CallEntry>,
+    /// The session's signalling log, oldest first.
+    pub signals: Vec<SignalEntry>,
     /// The last grant folded in, to skip the control channel's steady repeats.
     last_call: Option<(SystemKey, Option<u32>, Option<u32>, String, f64)>,
 }
@@ -69,6 +73,9 @@ impl TrunkStore {
         for a in &report.aliases {
             self.apply_alias(a);
             touched.insert(system_key(&a.identity));
+        }
+        for s in &report.signals {
+            self.note_signal(s);
         }
         touched
     }
@@ -139,6 +146,19 @@ impl TrunkStore {
         self.last_call = Some((key, g.group, g.source, g.channel.raw.clone(), g.at_s));
         if self.history.len() > HISTORY_MAX {
             self.history.remove(0);
+        }
+    }
+
+    /// Fold a control-channel message into the session signalling log.
+    fn note_signal(&mut self, s: &TrunkSignal) {
+        self.signals.push(SignalEntry {
+            at_s: s.at_s,
+            system: system_key(&s.identity),
+            text: s.text.clone(),
+            raw: s.raw.clone(),
+        });
+        if self.signals.len() > SIGNAL_MAX {
+            self.signals.remove(0);
         }
     }
 
@@ -318,5 +338,22 @@ mod tests {
         // The same grant repeated within a second is de-duplicated.
         store.apply(&report);
         assert_eq!(store.history.len(), 1);
+    }
+
+    #[test]
+    fn signals_are_logged_with_their_system() {
+        let mut store = TrunkStore::default();
+        let mut report = TrunkReport::default();
+        report.signals.push(TrunkSignal {
+            identity: identity(),
+            at_s: 1.5,
+            text: "grant TG 4001".into(),
+            raw: vec![0x1, 0x2, 0x3],
+        });
+        store.apply(&report);
+        assert_eq!(store.signals.len(), 1);
+        assert_eq!(store.signals[0].system, SystemKey("p25-nac-293".into()));
+        assert_eq!(store.signals[0].text, "grant TG 4001");
+        assert_eq!(store.signals[0].raw, vec![1, 2, 3]);
     }
 }

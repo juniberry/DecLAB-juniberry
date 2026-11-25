@@ -15,7 +15,8 @@ use crate::heard::HeardList;
 
 use declab_api::{
     Audio, Block, Card, Decoder, DecoderFactory, DecoderInfo, Family, Gauge, GrantKind, InputSpec,
-    Iq, Lock, NearbyCell, Sink, TrunkChannel, TrunkGrant, TrunkIdentity, TrunkProtocol, TrunkStatus,
+    Iq, Lock, NearbyCell, Sink, TrunkChannel, TrunkGrant, TrunkIdentity, TrunkProtocol, TrunkSignal,
+    TrunkStatus,
 };
 use declab_pmr::tetra::mac::{self, Address, ChanAlloc, Neighbour, Signal, Sync, SysInfo};
 use declab_pmr::tetra::receiver::RATE;
@@ -156,6 +157,12 @@ impl Tetra {
 
     fn note(&mut self, value: String, out: &mut Sink) {
         out.log(value.clone());
+        out.trunk.signals.push(TrunkSignal {
+            identity: self.identity(),
+            at_s: self.now_s,
+            text: value.clone(),
+            raw: Vec::new(),
+        });
         self.recent.push_front(("TETRA".into(), value));
         self.recent.truncate(RECENT);
     }

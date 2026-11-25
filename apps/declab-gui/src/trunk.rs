@@ -23,6 +23,7 @@ pub enum TrunkTab {
     Talkgroups,
     Radios,
     History,
+    Signalling,
 }
 
 /// The workspace's UI state: whether it is open and which system is selected.
@@ -113,6 +114,7 @@ impl TrunkPage {
                             ui.selectable_value(&mut self.tab, TrunkTab::Talkgroups, "Talkgroups");
                             ui.selectable_value(&mut self.tab, TrunkTab::Radios, "Radios");
                             ui.selectable_value(&mut self.tab, TrunkTab::History, "History");
+                            ui.selectable_value(&mut self.tab, TrunkTab::Signalling, "Signalling");
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui.button("Import CSV").clicked() {
                                     if let Some(sys) = store.systems.get_mut(&key) {
@@ -173,6 +175,9 @@ impl TrunkPage {
                             }
                             TrunkTab::History => {
                                 history(ui, &*store, &key);
+                            }
+                            TrunkTab::Signalling => {
+                                signalling(ui, &*store, &key);
                             }
                         }
                     },
@@ -592,4 +597,34 @@ fn kind_label(kind: declab_api::GrantKind) -> &'static str {
         GrantKind::Broadcast => "bcast",
         GrantKind::Other => "other",
     }
+}
+
+/// The session's control-channel signalling log for one system, newest first.
+fn signalling(ui: &mut Ui, store: &TrunkStore, key: &SystemKey) {
+    let entries: Vec<_> = store.signals.iter().filter(|e| &e.system == key).collect();
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Signalling").color(AMBER));
+        ui.label(RichText::new(format!("{} messages this session", entries.len())).color(GREY).size(12.0));
+    });
+    if entries.is_empty() {
+        ui.label(RichText::new("no control-channel messages yet").color(GREY));
+        return;
+    }
+    egui::Grid::new("trunk_signalling").striped(true).spacing(egui::vec2(12.0, 2.0)).show(ui, |ui| {
+        plain_head(ui, "time");
+        plain_head(ui, "message");
+        plain_head(ui, "raw");
+        ui.end_row();
+        for e in entries.iter().rev() {
+            ui.label(RichText::new(crate::panels::clock(e.at_s.max(0.0))).color(GREY));
+            ui.label(&e.text);
+            let hex = if e.raw.is_empty() {
+                String::new()
+            } else {
+                e.raw.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ")
+            };
+            ui.label(RichText::new(hex).color(GREY).size(11.0));
+            ui.end_row();
+        }
+    });
 }

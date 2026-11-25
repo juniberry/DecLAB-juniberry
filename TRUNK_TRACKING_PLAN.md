@@ -54,31 +54,31 @@ Decisions confirmed by the user:
   (SysCode net/site + colour code) emit. A manual per-system band plan
   (base + step, edited in the header) resolves LPCN→Hz so DMR grants can be
   followed; automatic discovery of the plan from `Chan_Freq` remains.
-- **M2 (full UX)** — partial. Inline name editing (with OTA-alias hint), a
-  free-text search over talkgroups/radios (now also tags and notes), a
+- **M2 (full UX)** — done. Inline name editing (with OTA-alias hint), a
+  free-text search over talkgroups/radios (also tags and notes), a
   user-resizable name column (drag the ⇔ handle, width persisted per system
   as `ui.name_width`), sortable column headers (click to sort by id, name,
   priority, radios/TG, last), inline comma-separated tags and notes editing,
-  a tabbed workspace (Talkgroups / Radios / History), a session call log
-  (History tab), and per-system CSV import/export (RFC 4180) are done. The
-  Signalling tab (raw control-channel message log) remains.
+  a tabbed workspace (Talkgroups / Radios / History / Signalling), a session
+  call log (History tab), a control-channel message log (Signalling tab),
+  and per-system CSV import/export (RFC 4180).
 - **Controller extraction** — done. `declab-trunk/src/controller.rs`:
   `choose_victim` (priority preemption) and `stale` (hang), used by the GUI,
   with tests.
-- **Tests** — `declab-trunk` (19): store ingest, key, rules, persistence,
+- **Tests** — `declab-trunk` (20): store ingest, key, rules, persistence,
   controller, multi-protocol isolation, history dedup, CSV round-trip,
-  band plan. `declab-decoders` (37): P25 grant, TETRA status/grant, DMR grant,
-  voice-adapter merge. `declab-engine` (3): trunk queue end-to-end.
-  `declab-gui` (46).
+  band plan, signalling log. `declab-decoders` (37): P25 grant,
+  TETRA status/grant, DMR grant, voice-adapter merge. `declab-engine` (3):
+  trunk queue end-to-end. `declab-gui` (46).
 - **Lifecycle/UI** — banner on new-system discovery (remembered via
   `announced`, suppressed in screenshots); `stop()` clears the follow
   controller's active grants; `on_exit` saves trunk records; the trunk
   workspace is a separate native viewport (`show_viewport_immediate`), so it
   moves independently of the main window instead of floating inside it.
 
-Remaining: M2 Signalling tab (raw control-channel log), M2.5 P25 phase 2
-LCCH, M3 DMR `Chan_Freq` discovery, M4 NXDN CAC, M5 TETRA `FocusCall`,
-M6 polish (recording completion, OTA aliases, CLI).
+Remaining: M2.5 P25 phase 2 LCCH, M3 DMR `Chan_Freq` discovery,
+M4 NXDN CAC, M5 TETRA `FocusCall`, M6 polish (recording completion,
+OTA aliases, CLI).
 
 ## 1. Goal
 

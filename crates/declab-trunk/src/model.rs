@@ -242,6 +242,16 @@ pub struct CallEntry {
     pub emergency: bool,
 }
 
+/// One decoded control-channel message, in the session's signalling log.
+#[derive(Debug, Clone)]
+pub struct SignalEntry {
+    pub at_s: f64,
+    pub system: SystemKey,
+    pub text: String,
+    /// Raw bytes when the message was not fully decoded.
+    pub raw: Vec<u8>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

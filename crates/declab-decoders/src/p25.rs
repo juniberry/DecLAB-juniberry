@@ -13,7 +13,7 @@ use crate::heard::HeardList;
 
 use declab_api::{
     Audio, Block, Card, Decoder, DecoderFactory, DecoderInfo, Family, Gauge, GrantKind, InputSpec,
-    Iq, Lock, Sink, TrunkChannel, TrunkGrant, TrunkIdentity, TrunkProtocol, TrunkStatus,
+    Iq, Lock, Sink, TrunkChannel, TrunkGrant, TrunkIdentity, TrunkProtocol, TrunkSignal, TrunkStatus,
 };
 use declab_pmr::p25::imbe_frame::ImbeFrame;
 use declab_pmr::p25::receiver::{RATE, SNR_GATE_DB};
@@ -316,6 +316,12 @@ impl P25 {
         if let Tsbk::Iden { id, band } = t {
             self.bands.insert(id, band);
         }
+        out.trunk.signals.push(TrunkSignal {
+            identity: self.identity(),
+            at_s: self.now_s,
+            text: t.to_string(),
+            raw: Vec::new(),
+        });
         match t {
             Tsbk::GroupGrant { opts, band, channel, group, source } => {
                 self.follow(band, channel, format!("TG {group}"), opts.encrypted(), out);

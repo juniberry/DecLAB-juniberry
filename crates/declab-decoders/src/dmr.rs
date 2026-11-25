@@ -21,7 +21,7 @@ use crate::heard::{HeardList, LastCall};
 use declab_api::{
     Audio, Block, Card, DataPacket, Decoder, DecoderFactory, DecoderInfo, Family, Gauge, GrantKind,
     InputSpec, Iq, Location, Lock, Sink, TrunkChannel, TrunkGrant, TrunkIdentity, TrunkProtocol,
-    TrunkStatus,
+    TrunkSignal, TrunkStatus,
 };
 use declab_pmr::dmr::data::Packet;
 use declab_pmr::dmr::lrrp::{self, Lrrp};
@@ -429,6 +429,16 @@ impl Dmr {
             self.last_csbk.push(csbk);
         }
         self.note(slot_name(slot).into(), csbk.to_string(), out);
+        let raw = match &csbk {
+            Csbk::Other { bytes, .. } => bytes.to_vec(),
+            _ => Vec::new(),
+        };
+        out.trunk.signals.push(TrunkSignal {
+            identity: self.identity(),
+            at_s: self.now_s,
+            text: csbk.to_string(),
+            raw,
+        });
     }
 
     /// A data packet: LRRP locations to the card and log, the rest a line.

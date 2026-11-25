@@ -613,6 +613,17 @@ pub struct TrunkSite {
     pub detail: String,
 }
 
+/// A decoded control-channel message, for the signalling log.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TrunkSignal {
+    pub identity: TrunkIdentity,
+    pub at_s: f64,
+    /// A human-readable decoded summary.
+    pub text: String,
+    /// Raw message bytes when the message is not fully decoded.
+    pub raw: Vec<u8>,
+}
+
 /// Everything a decoder reports about trunking since the last block. The host
 /// drains it into a per-VFO queue; the vectors keep capacity across blocks.
 #[derive(Debug, Clone, Default)]
@@ -622,6 +633,7 @@ pub struct TrunkReport {
     pub calls: Vec<TrunkCallEvent>,
     pub aliases: Vec<TrunkAlias>,
     pub sites: Vec<TrunkSite>,
+    pub signals: Vec<TrunkSignal>,
 }
 
 impl TrunkReport {
@@ -632,6 +644,7 @@ impl TrunkReport {
         self.calls.clear();
         self.aliases.clear();
         self.sites.clear();
+        self.signals.clear();
     }
 }
 

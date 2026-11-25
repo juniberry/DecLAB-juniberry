@@ -183,9 +183,9 @@ the architecture, the milestones and what was measured along the way.
 ## Notes
 
 - **Encryption:** encrypted calls are shown as encrypted and are not decoded.
-- **TETRA speech:** the ACELP codec is ETSI-licensed, so it is not in this
-  repository. Without it TETRA decodes in full except that speech is not
-  played.
+- **TETRA speech:** the ACELP codec is built from the vendored
+  [libtetra-acelp](https://github.com/misadeks/libtetra-acelp) crate, so
+  speech plays on every platform.
 - **Listen responsibly:** what you may receive, and what you may do with it,
   depends on where you are.
 
@@ -206,7 +206,10 @@ and MeshCore's layouts from [MeshCore](https://github.com/meshcore-dev/MeshCore)
 Regional Parameters as [LoRaMac-node](https://github.com/Lora-net/LoRaMac-node)
 (Revised BSD) tabulates them, and Meshtastic's regions and channel formula
 come from its [firmware](https://github.com/meshtastic/firmware) (GPL-3.0). DAB+ audio is decoded by
-[libxaac](https://github.com/ittiam-systems/libxaac) (Apache-2.0).
+[libxaac](https://github.com/ittiam-systems/libxaac) (Apache-2.0). TETRA
+ACELP speech uses the vendored clean-room
+[libtetra-acelp](https://github.com/misadeks/libtetra-acelp) (MIT OR
+Apache-2.0).
 
 ## Licence
 

@@ -10,3 +10,6 @@ rust-version.workspace = true
 
 [dependencies]
 num-complex.workspace = true
+# TETRA full-rate ACELP speech (ETSI EN 300 395-2 clause 4), vendored so the
+# codec builds natively on every platform.
+tetra-acelp = { path = "../../third_party/tetra-acelp" }

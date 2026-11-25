@@ -2,8 +2,8 @@
 //! TETRA (ETSI EN 300 392-2) downlink, from `crates/declab-pmr`: the cell
 //! (MCC, MNC, colour code, location area, main carrier), group and
 //! individual calls (who, to whom, on which timeslot), transmit grants,
-//! status and short data, and speech through the ACELP codec when its
-//! library is installed (see `declab_pmr::vocoder::acelp`).
+//! status and short data, and speech through the native ACELP codec (see
+//! `declab_pmr::vocoder::acelp`).
 //!
 //! Encrypted signalling is shown as such; speech is muted when the call's
 //! signalling was encrypted or end-to-end encryption was granted, and when
@@ -18,7 +18,9 @@ use declab_api::{
     NearbyCell, Sink,
 };
 use declab_pmr::tetra::mac::{self, Address, ChanAlloc, Neighbour, Signal, Sync, SysInfo};
-use declab_pmr::tetra::receiver::{RATE, SNR_GATE_DB};
+use declab_pmr::tetra::receiver::RATE;
+#[cfg(feature = "ui")]
+use declab_pmr::tetra::receiver::SNR_GATE_DB;
 use declab_pmr::tetra::{Event, Receiver};
 use declab_pmr::vocoder::Upsample6;
 use declab_pmr::vocoder::acelp::{Acelp, SLOT_SAMPLES};
@@ -103,8 +105,7 @@ struct Tetra {
     neighbours: Vec<Neighbour>,
     /// The timeslot whose speech is being played, and when it last spoke.
     playing: Option<(u8, f64)>,
-    codec: Result<Acelp, String>,
-    codec_noted: bool,
+    codec: Acelp,
     recent: VecDeque<(String, String)>,
     last_other: Vec<String>,
     now_s: f64,
@@ -133,8 +134,7 @@ impl Tetra {
             calls: Vec::new(),
             neighbours: Vec::new(),
             playing: None,
-            codec: Acelp::load(),
-            codec_noted: false,
+            codec: Acelp::new(),
             recent: VecDeque::new(),
             last_other: Vec::new(),
             now_s: 0.0,
@@ -435,18 +435,7 @@ impl Tetra {
         if muted {
             return;
         }
-        let codec = match &mut self.codec {
-            Ok(c) => c,
-            Err(e) => {
-                if !self.codec_noted {
-                    self.codec_noted = true;
-                    let msg = format!("speech not played: {e}");
-                    out.log(msg);
-                }
-                return;
-            }
-        };
-        codec.decode(llr, &mut self.pcm8);
+        self.codec.decode(llr, &mut self.pcm8);
         self.slots_spoken += 1;
         self.pcm48.clear();
         self.up.process(&self.pcm8, &mut self.pcm48);
@@ -605,13 +594,7 @@ impl Tetra {
                 "SNR gate",
                 format!("{:.0} dB ({} turned away)", self.rx.snr_gate_db, st.gated),
             ),
-            pair(
-                "speech",
-                match &self.codec {
-                    Ok(_) => format!("{} slots played", self.slots_spoken),
-                    Err(_) => "codec not installed".into(),
-                },
-            ),
+            pair("speech", format!("{} slots played", self.slots_spoken)),
         ]);
         let mut text: Vec<(String, String)> = self
             .calls
@@ -729,15 +712,8 @@ mod tests {
             log.append(&mut sink.log);
             sound += sink.audio.iter().map(|a| a.samples.len()).sum::<usize>();
         }
-        // Speech when the codec library is there (DECLAB_ACELP or next to
-        // the test executable): every traffic slot, 60 ms at 48 kHz.
-        match Acelp::load() {
-            Ok(_) => assert_eq!(sound, traffic as usize * 2_880, "{log:#?}"),
-            Err(_) => assert!(
-                log.iter().any(|l| l.starts_with("speech not played")),
-                "{log:#?}"
-            ),
-        }
+        // Every traffic slot plays 60 ms at 48 kHz.
+        assert_eq!(sound, traffic as usize * 2_880, "{log:#?}");
         let has = |s: &str| log.iter().any(|l| l == s);
         assert!(has("cell MCC 234 MNC 1234 colour code 17"), "{log:#?}");
         assert!(has("LA 1001, main carrier 430.8500 MHz"), "{log:#?}");

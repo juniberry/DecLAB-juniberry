@@ -9,11 +9,14 @@
 //! - [`mac`]: the PDUs (clauses 14, 18, 21).
 //! - [`receiver`]: IQ to events.
 //! - [`sim`]: a simulated base station for the tests and sweeps.
+//! - [`speech_channel`]: TCH/S channel decoding for the ACELP codec
+//!   (`crate::vocoder::acelp`).
 
 pub mod coding;
 pub mod mac;
 pub mod receiver;
 pub mod sim;
+pub mod speech_channel;
 
 pub use mac::{Pdu, Signal};
 pub use receiver::{Event, Receiver};

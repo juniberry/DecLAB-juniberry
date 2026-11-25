@@ -5,28 +5,36 @@
 //! Timeslot 1 is the MCCH: a synchronization burst (BSCH + BNCH SYSINFO)
 //! in frame 18 and whenever no signalling is queued, else an SCH/F with the
 //! queued MAC-RESOURCE PDUs. One timeslot may carry a call's traffic
-//! (TCH/S, frames 1–17; its type-4 bits are a stand-in pattern since the
-//! speech codec lives outside this crate). The rest are unallocated
+//! (TCH/S, frames 1–17; its type-4 bits carry two frames of a 1 kHz tone
+//! encoded with the vendored ACELP codec). The rest are unallocated
 //! half-slot bursts with null PDUs.
 
 use std::collections::VecDeque;
 
+use tetra_acelp::Encoder;
+
 use super::coding::{self, Chan};
 use super::mac::{self, AccessAssign, Address, ChanAlloc, Signal, Sync, SysInfo};
+use super::speech_channel;
 use super::{ALPHA, SLOT_BITS, SYMBOL_RATE, normal_burst, sync_burst, transition};
 use crate::fsk4::{Iq, rrc};
 
-/// Deterministic stand-in TCH/S type-4 bits for traffic slot `n`.
+/// TCH/S type-4 bits for traffic slot `n`: two 30 ms frames of a 1 kHz tone,
+/// encoded and channel-coded as the standard does. 480 samples at 8 kHz is
+/// exactly 60 cycles, so consecutive slots join without a phase step.
 pub fn test_traffic(n: u32) -> Vec<u8> {
-    let mut x = n.wrapping_mul(2_654_435_761).wrapping_add(99);
-    (0..432)
-        .map(|_| {
-            x ^= x << 13;
-            x ^= x >> 17;
-            x ^= x << 5;
-            (x & 1) as u8
-        })
-        .collect()
+    let mut pcm = [[0i16; 240]; 2];
+    for (i, s) in pcm.iter_mut().flatten().enumerate() {
+        let t = (n as f64 * 480.0 + i as f64) / 8_000.0;
+        let phase = 2.0 * std::f64::consts::PI * 1_000.0 * t;
+        *s = (0.25 * phase.sin() * f64::from(i16::MAX)) as i16;
+    }
+    let mut encoder = Encoder::new();
+    let frames: [[u8; 137]; 2] = pcm.map(|samples| {
+        let bits = encoder.encode(&samples).to_bits();
+        bits.map(u8::from)
+    });
+    speech_channel::encode_slot(&frames, false)
 }
 
 pub struct Cell {

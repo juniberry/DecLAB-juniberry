@@ -164,7 +164,7 @@ DecLAB is GPL-3.0-or-later, so DAB+ uses libxaac (§20).
 | V2 | NXDN48 conventional voice (`nxdn` plug-in), SNR gate in DMR and NXDN | ✅ 2026-10-29 in simulation only; NXDN trunking (CAC), data calls and NXDN96 not yet |
 | V2b | One "Digital voice" decoder detecting DMR, NXDN48 and NXDN96; NXDN96 | ✅ 2026-10-29 in simulation only; NXDN96 voice is half-rate (EHR) only |
 | V3 | P25 phase 1 in Digital voice: conventional calls (HDU, LDU1/2, TDU, TDULC), control channel TSBKs, IMBE vocoder (port of mbelib) | ✅ 2026-10-29 in simulation only; phase 2 (TDMA) added 2026-11-08 (§33); encrypted voice not decoded |
-| V4 | TETRA downlink in Digital voice: cell, calls, status, SDS; π/4-DQPSK coherent receiver; ACELP speech via a separate library | ✅ 2026-10-30 in simulation only; speech needs `tetra_acelp.dll` (private, not GPL); π/8-D8PSK, QAM and the uplink not decoded |
+| V4 | TETRA downlink in Digital voice: cell, calls, status, SDS; π/4-DQPSK coherent receiver; ACELP speech (`third_party/tetra-acelp`) | ✅ 2026-10-30 in simulation only; π/8-D8PSK, QAM and the uplink not decoded |
 | S1 | Network IQ source: raw IQ over TCP (connect or listen) or UDP, rtl_tcp recognised and tuned; SDR++'s IQ Exporter as the way in for radios without a driver here (SDRplay RSPduo) | ✅ 2026-11-03 against a stand-in sender (`net_send`); SDR++ itself not yet tried. Native SDRplay API next |
 | I1 | ISM devices (rtl_433's protocols): wideband burst finder, OOK/FSK pulse detection, rtl_433's slicers, device decoders from 29 rtl_433 files, flex decoder, heard-devices table, simulator | ✅ 2026-11-05 in simulation only: no real sensor heard yet |
 | L1 | LoRa mesh: CSS receiver for every preset at once, Meshtastic (default keys) and MeshCore (adverts, Public channel) packets, nodes/messages/packets tabs, simulator | ✅ 2026-11-05 in simulation; live, real LoRa frames (another 0x12 user) decode with good CRCs; no Meshtastic/MeshCore heard yet (§32) |
@@ -751,11 +751,12 @@ TS2) at falling C/N, with C/N measured in 12.5 kHz.
   derotated differential products.
 - **Digital voice** now takes 72 kS/s (25 kHz): TETRA reads it as is, the
   4FSK modes after one shared decimation by 3 (9 kHz low-pass, 49 taps).
-- **Speech:** ETSI EN 300 395-2's reference C code (downloaded with the
-  user's OK) is ETSI-licensed, so its Rust port lives in a separate private
-  crate, `..\DecTETRA-acelp`, built as `tetra_acelp.dll` and loaded at run
-  time (`declab_pmr::vocoder::acelp`). Without it TETRA decodes in full and
-  says "codec not installed". The portable build copies it when built.
+- **Speech:** the clause 4 ACELP codec is the vendored clean-room
+  `tetra-acelp` crate (`third_party/tetra-acelp`, MIT/Apache-2.0); the TCH/S
+  channel decoding is `declab_pmr::tetra::speech_channel`. Both build into
+  every target, so TETRA speech plays on every platform with no external
+  library. The simulator's traffic slots carry two frames of a 1 kHz tone
+  through the encoder, so the end-to-end test checks the decoded tone.
 - **Encryption:** speech is muted when the call's MAC signalling was
   encrypted, end-to-end encryption was granted, or traffic appears on a
   cell offering air-interface encryption with no clear set-up heard.

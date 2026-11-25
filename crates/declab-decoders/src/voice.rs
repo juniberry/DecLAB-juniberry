@@ -507,7 +507,7 @@ mod tests {
         iq.extend(declab_pmr::p25p2::sim::modulate(&b2, RATE, 0.1));
         iq.extend_from_slice(&gap);
         let mut cell = declab_pmr::tetra::sim::Cell::new(234, 1234, 17);
-        let (bt, _) = declab_pmr::tetra::sim::call(&mut cell, 9001, 4_000_123, 10);
+        let (bt, tetra_traffic) = declab_pmr::tetra::sim::call(&mut cell, 9001, 4_000_123, 10);
         iq.extend(declab_pmr::tetra::sim::modulate(&bt, RATE, 0.1));
         iq.extend_from_slice(&gap);
         // One noise floor over it all: 18 dB C/N in 12.5 kHz.
@@ -594,8 +594,13 @@ mod tests {
             "{log:#?}"
         );
         // Every voice frame spoken, once: 18 (DMR) + 32 + 48 (NXDN) + 36 (P25)
-        // + 36 (P25 phase 2) frames of 20 ms at 48 kHz.
-        assert_eq!(sound, (18 + 32 + 48 + 36 + 36) * 960, "{log:#?}");
+        // + 36 (P25 phase 2) frames of 20 ms at 48 kHz, plus TETRA's 60 ms
+        // slots at 48 kHz.
+        assert_eq!(
+            sound,
+            (18 + 32 + 48 + 36 + 36) * 960 + tetra_traffic as usize * 2_880,
+            "{log:#?}"
+        );
         // No mode other than the one on the air logs anything.
         assert!(
             !log.iter()

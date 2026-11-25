@@ -8,8 +8,8 @@
 //!
 //! Both share mbelib's synthesiser (`mbe.rs`).
 //!
-//! - [`acelp`]: TETRA's ACELP, loaded at run time from a separate library
-//!   (ETSI's code is not GPL).
+//! - [`acelp`]: TETRA's ACELP, built natively from the vendored clean-room
+//!   `tetra-acelp` crate.
 
 pub mod acelp;
 pub mod ambe2;

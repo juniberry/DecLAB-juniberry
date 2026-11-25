@@ -35,6 +35,8 @@ pub struct TrunkPage {
     pub tab: TrunkTab,
     /// A one-line status from the last import/export.
     pub notice: Option<String>,
+    /// A system awaiting deletion confirmation.
+    pub confirm_delete: Option<SystemKey>,
 }
 
 impl TrunkPage {
@@ -143,6 +145,9 @@ impl TrunkPage {
                                         }
                                     }
                                 }
+                                if ui.button("Delete").clicked() {
+                                    self.confirm_delete = Some(key.clone());
+                                }
                             });
                         });
                         if let Some(n) = &self.notice {
@@ -174,6 +179,39 @@ impl TrunkPage {
                 );
             }
         });
+        // Confirm and perform a system deletion.
+        if let Some(key) = self.confirm_delete.clone() {
+            let name = store
+                .systems
+                .get(&key)
+                .map(|s| if s.system_name.is_empty() { key.to_string() } else { s.system_name.clone() })
+                .unwrap_or_else(|| key.to_string());
+            let mut do_delete = false;
+            let modal = egui::Modal::new(egui::Id::new("delete_system")).show(ui.ctx(), |ui| {
+                ui.label(RichText::new("Delete system?").strong());
+                ui.label(format!("{name} and its records will be removed."));
+                ui.horizontal(|ui| {
+                    if ui.button("Delete").clicked() {
+                        do_delete = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.confirm_delete = None;
+                    }
+                });
+            });
+            if modal.should_close() {
+                self.confirm_delete = None;
+            }
+            if do_delete {
+                store.systems.remove(&key);
+                if self.selected.as_ref() == Some(&key) {
+                    self.selected = None;
+                }
+                self.confirm_delete = None;
+                self.notice = Some(format!("deleted {name}"));
+                let _ = declab_trunk::persist::file(&key).and_then(|p| std::fs::remove_file(p).ok());
+            }
+        }
         (close, dirty)
     }
 }
@@ -262,6 +300,26 @@ fn system_header(ui: &mut Ui, sys: &mut SystemRecord) -> bool {
         dirty |= ui
             .add(egui::DragValue::new(&mut sys.rules.hang_s).range(1.0..=30.0).speed(0.1))
             .changed();
+    });
+    // A linear LPCN→frequency plan, used to resolve DMR Tier III grants whose
+    // channel is given as a logical number rather than a frequency.
+    let mut base_mhz = sys.band_plan.base_hz / 1e6;
+    let mut step_khz = sys.band_plan.step_hz / 1e3;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("band plan").color(GREY).size(12.0));
+        ui.label(RichText::new("base MHz").color(GREY).size(12.0));
+        let b = ui
+            .add(egui::DragValue::new(&mut base_mhz).range(0.0..=2000.0).speed(0.001).suffix(" MHz"))
+            .changed();
+        ui.label(RichText::new("step kHz").color(GREY).size(12.0));
+        let s = ui
+            .add(egui::DragValue::new(&mut step_khz).range(0.0..=200.0).speed(0.1).suffix(" kHz"))
+            .changed();
+        if b || s {
+            sys.band_plan.base_hz = base_mhz * 1e6;
+            sys.band_plan.step_hz = step_khz * 1e3;
+            dirty = true;
+        }
     });
     dirty
 }

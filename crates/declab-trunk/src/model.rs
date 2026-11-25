@@ -95,6 +95,26 @@ impl Default for FollowRules {
     }
 }
 
+/// A linear logical-channel→frequency plan for a system: `base_hz + lpcn *
+/// step_hz`. Empty (`step_hz == 0`) until the user enters one or the decoder
+/// discovers a channel announcement.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct BandPlan {
+    pub base_hz: f64,
+    pub step_hz: f64,
+}
+
+impl BandPlan {
+    /// Resolve a logical channel number to a frequency, or `None` when the
+    /// plan is unset.
+    pub fn resolve(&self, lpcn: u16) -> Option<f64> {
+        if self.step_hz <= 0.0 {
+            return None;
+        }
+        Some(self.base_hz + f64::from(lpcn) * self.step_hz)
+    }
+}
+
 /// One talkgroup heard on a system.
 #[derive(Debug, Clone, Default)]
 pub struct TalkgroupRecord {
@@ -175,6 +195,8 @@ pub struct SystemRecord {
     /// The banner for this system has been shown.
     pub announced: bool,
     pub rules: FollowRules,
+    /// The LPCN→frequency plan for resolving channel numbers (DMR Tier III).
+    pub band_plan: BandPlan,
     /// The width of the name column in the trunk page, points (adjustable).
     pub name_width: f32,
     pub talkgroups: BTreeMap<u32, TalkgroupRecord>,
@@ -218,4 +240,22 @@ pub struct CallEntry {
     pub hz: Option<f64>,
     pub encrypted: bool,
     pub emergency: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_band_plan_resolves_a_channel_number() {
+        let plan = BandPlan { base_hz: 450_000_000.0, step_hz: 12_500.0 };
+        assert_eq!(plan.resolve(0), Some(450_000_000.0));
+        assert_eq!(plan.resolve(77), Some(450_000_000.0 + 77.0 * 12_500.0));
+    }
+
+    #[test]
+    fn an_unset_band_plan_resolves_nothing() {
+        let plan = BandPlan::default();
+        assert_eq!(plan.resolve(77), None);
+    }
 }

@@ -549,6 +549,8 @@ pub struct TrunkChannel {
     /// The raw channel identifier ("band 1 ch 0x123", "LPCN 77 slot 1").
     pub raw: String,
     pub slot: Option<u8>,
+    /// The logical channel number when the protocol has one (DMR LPCN).
+    pub lpcn: Option<u16>,
     /// The grant is on the control channel's own carrier (TETRA).
     pub same_carrier: bool,
 }

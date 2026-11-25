@@ -109,6 +109,10 @@ pub fn load(key: &SystemKey) -> Option<SystemRecord> {
             hang_s: num(&pairs, "rule.hang_s").unwrap_or(4.0),
             preempt: get("rule.preempt").is_none_or(|v| v == "1"),
         },
+        band_plan: crate::model::BandPlan {
+            base_hz: num(&pairs, "band.base_hz").unwrap_or(0.0),
+            step_hz: num(&pairs, "band.step_hz").unwrap_or(0.0),
+        },
         ..SystemRecord::default()
     };
     for (k, _) in &pairs {
@@ -201,6 +205,8 @@ pub fn save(sys: &SystemRecord) -> std::io::Result<()> {
     put(&mut out, "rule.max_followers", &sys.rules.max_followers.to_string());
     put(&mut out, "rule.hang_s", &format!("{:.1}", sys.rules.hang_s));
     put(&mut out, "rule.preempt", if sys.rules.preempt { "1" } else { "0" });
+    put(&mut out, "band.base_hz", &format!("{:.0}", sys.band_plan.base_hz));
+    put(&mut out, "band.step_hz", &format!("{:.0}", sys.band_plan.step_hz));
     for (id, tg) in &sys.talkgroups {
         put(&mut out, &format!("talkgroup.{id}.name"), &tg.name);
         put(&mut out, &format!("talkgroup.{id}.alias"), &tg.alias);
@@ -329,6 +335,7 @@ mod tests {
         sys.nac = Some(0x293);
         sys.control_hz = 851_000_000.0;
         sys.name_width = 180.0;
+        sys.band_plan = crate::model::BandPlan { base_hz: 450_000_000.0, step_hz: 12_500.0 };
         sys.talkgroups.insert(4001, TalkgroupRecord {
             id: 4001,
             name: "Fire Dispatch".into(),
@@ -366,6 +373,8 @@ mod tests {
         assert_eq!(loaded.nac, Some(0x293));
         assert_eq!(loaded.control_hz, 851_000_000.0);
         assert_eq!(loaded.name_width, 180.0);
+        assert_eq!(loaded.band_plan.base_hz, 450_000_000.0);
+        assert_eq!(loaded.band_plan.step_hz, 12_500.0);
         let tg = &loaded.talkgroups[&4001];
         assert_eq!(tg.name, "Fire Dispatch");
         assert_eq!(tg.alias, "FDO");

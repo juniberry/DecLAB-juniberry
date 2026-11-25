@@ -301,6 +301,7 @@ impl P25 {
                 hz,
                 raw: self.channel(band, channel),
                 slot: None,
+                lpcn: None,
                 same_carrier: false,
             },
             encrypted,

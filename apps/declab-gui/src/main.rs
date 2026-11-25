@@ -872,9 +872,10 @@ impl App {
     }
 
     /// Fold one grant into the active-call list: refresh an entry within 2 kHz
-    /// of the same channel, else add one.
-    fn note_grant(active: &mut Vec<ActiveCall>, g: &declab_api::TrunkGrant, dec: usize) {
-        let Some(hz) = g.channel.hz else { return };
+    /// of the same channel, else add one. `hz` is the grant's resolved
+    /// frequency (direct, or via the system's band plan).
+    fn note_grant(active: &mut Vec<ActiveCall>, g: &declab_api::TrunkGrant, dec: usize, hz: Option<f64>) {
+        let Some(hz) = hz else { return };
         let system = declab_trunk::key::system_key(&g.identity);
         let now = Instant::now();
         if let Some(c) = active.iter_mut().find(|c| (c.hz - hz).abs() < 2_000.0) {
@@ -899,6 +900,17 @@ impl App {
             dec,
             wanted: now,
         });
+    }
+
+    /// The frequency a grant lands on: its own channel when known, else the
+    /// system's band plan resolves its logical channel number (DMR LPCN).
+    fn resolve_grant_hz(&self, g: &declab_api::TrunkGrant) -> Option<f64> {
+        if let Some(hz) = g.channel.hz {
+            return Some(hz);
+        }
+        let lpcn = g.channel.lpcn?;
+        let key = declab_trunk::key::system_key(&g.identity);
+        self.trunk.systems.get(&key)?.band_plan.resolve(lpcn)
     }
 
     /// Open and close follower VFOs from the active grants, honouring each
@@ -2164,7 +2176,8 @@ impl App {
             let dec = self.slots.iter().find(|s| s.vid == Some(vid)).map(|s| s.dec);
             for g in &report.grants {
                 if let Some(dec) = dec {
-                    Self::note_grant(&mut self.trunk_active, g, dec);
+                    let hz = self.resolve_grant_hz(g);
+                    Self::note_grant(&mut self.trunk_active, g, dec, hz);
                 }
             }
         }
@@ -2471,8 +2484,7 @@ impl App {
                     }
                     ui.label(RichText::new("or middle-click the band").size(12.0).color(Color32::GRAY));
                     ui.add_space(12.0);
-                    let trunk_count = self.trunk.systems.len();
-                    if ui.button(format!("Trunk {trunk_count}")).clicked() {
+                    if ui.button("Trunking").clicked() {
                         self.trunk_page.open = !self.trunk_page.open;
                     }
                     if ui.button("Settings").clicked() {

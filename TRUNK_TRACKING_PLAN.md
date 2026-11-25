@@ -49,10 +49,11 @@ Decisions confirmed by the user:
 - **M5 (TETRA)** — emission done, follow not yet. TETRA emits `TrunkStatus`
   (protocol, MCC/MNC/colour/LA) and same-carrier grants from D-SETUP; data
   populates. `FocusCall` (call focus) and per-call recording remain.
-- **M3 (DMR Tier III)** — emission done, band plan/follow not yet. Grants
+- **M3 (DMR Tier III)** — emission done, follow partial. Grants
   (LPCN/slot, group/private, source, emergency) and control-channel status
-  (SysCode net/site + colour code) emit. LPCN→Hz (`Chan_Freq`) and following
-  remain.
+  (SysCode net/site + colour code) emit. A manual per-system band plan
+  (base + step, edited in the header) resolves LPCN→Hz so DMR grants can be
+  followed; automatic discovery of the plan from `Chan_Freq` remains.
 - **M2 (full UX)** — partial. Inline name editing (with OTA-alias hint), a
   free-text search over talkgroups/radios (now also tags and notes), a
   user-resizable name column (drag the ⇔ handle, width persisted per system
@@ -64,9 +65,9 @@ Decisions confirmed by the user:
 - **Controller extraction** — done. `declab-trunk/src/controller.rs`:
   `choose_victim` (priority preemption) and `stale` (hang), used by the GUI,
   with tests.
-- **Tests** — `declab-trunk` (17): store ingest, key, rules, persistence,
-  controller, multi-protocol isolation, history dedup, CSV round-trip.
-  `declab-decoders` (37): P25 grant, TETRA status/grant, DMR grant,
+- **Tests** — `declab-trunk` (19): store ingest, key, rules, persistence,
+  controller, multi-protocol isolation, history dedup, CSV round-trip,
+  band plan. `declab-decoders` (37): P25 grant, TETRA status/grant, DMR grant,
   voice-adapter merge. `declab-engine` (3): trunk queue end-to-end.
   `declab-gui` (46).
 - **Lifecycle/UI** — banner on new-system discovery (remembered via
@@ -76,7 +77,7 @@ Decisions confirmed by the user:
   moves independently of the main window instead of floating inside it.
 
 Remaining: M2 Signalling tab (raw control-channel log), M2.5 P25 phase 2
-LCCH, M3 DMR band plan + follow, M4 NXDN CAC, M5 TETRA `FocusCall`,
+LCCH, M3 DMR `Chan_Freq` discovery, M4 NXDN CAC, M5 TETRA `FocusCall`,
 M6 polish (recording completion, OTA aliases, CLI).
 
 ## 1. Goal

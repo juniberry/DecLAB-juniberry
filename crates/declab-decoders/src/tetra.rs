@@ -350,6 +350,7 @@ impl Tetra {
                         hz: None,
                         raw: timeslot.map_or(String::new(), |t| format!("TS{}", t + 1)),
                         slot: timeslot,
+                        lpcn: None,
                         same_carrier: true,
                     },
                     encrypted,

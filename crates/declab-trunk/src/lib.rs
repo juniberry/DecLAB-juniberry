@@ -20,7 +20,7 @@ pub mod store;
 
 pub use controller::{Follower, choose_victim, stale};
 pub use model::{
-    CallEntry, Confidence, FollowChoice, FollowMode, FollowRules, RadioRecord, SystemKey,
+    BandPlan, CallEntry, Confidence, FollowChoice, FollowMode, FollowRules, RadioRecord, SystemKey,
     SystemRecord, TalkgroupRecord,
 };
 pub use store::TrunkStore;

@@ -403,6 +403,7 @@ impl Dmr {
                         hz: None,
                         raw: format!("LPCN {lpcn} TS{}", gslot + 1),
                         slot: Some(gslot),
+                        lpcn: Some(lpcn),
                         same_carrier: false,
                     },
                     encrypted: false,

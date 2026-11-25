@@ -249,6 +249,23 @@ fn follow_button(ui: &mut Ui, choice: &mut FollowChoice) -> bool {
     changed
 }
 
+/// The record toggle: whether a followed call on this record is recorded to a
+/// WAV.
+fn record_button(ui: &mut Ui, record: &mut bool) -> bool {
+    let (label, colour) = if *record { ("⏺", AMBER) } else { ("○", GREY) };
+    let tip = if *record { "recording (click to stop)" } else { "record calls (click to start)" };
+    let mut changed = false;
+    if ui
+        .button(RichText::new(label).color(colour))
+        .on_hover_text(tip)
+        .clicked()
+    {
+        *record = !*record;
+        changed = true;
+    }
+    changed
+}
+
 fn system_header(ui: &mut Ui, sys: &mut SystemRecord) -> bool {
     let mut dirty = false;
     let title = if sys.system_name.is_empty() { sys.protocol.label() } else { sys.system_name.as_str() };
@@ -418,6 +435,7 @@ fn talkgroups(ui: &mut Ui, sys: &mut SystemRecord, search: &str) -> bool {
         sort_head(ui, "last", 5, &mut by);
         plain_head(ui, "");
         plain_head(ui, "🔇");
+        plain_head(ui, "⏺");
         ui.end_row();
         let now = sys.last_seen;
         let name_width = sys.name_width;
@@ -456,6 +474,7 @@ fn talkgroups(ui: &mut Ui, sys: &mut SystemRecord, search: &str) -> bool {
             ui.label(crate::panels::clock((now - r.last_seen).max(0.0)));
             ui.label(if r.encrypted { "🔒" } else { "" });
             dirty |= ui.checkbox(&mut r.lockout, "").on_hover_text("lock out").changed();
+            dirty |= record_button(ui, &mut r.record);
             ui.end_row();
         }
         ui.data_mut(|d| d.insert_temp(sort_id, by));
@@ -486,6 +505,7 @@ fn radios(ui: &mut Ui, sys: &mut SystemRecord, search: &str) -> bool {
         sort_head(ui, "last", 5, &mut by);
         plain_head(ui, "");
         plain_head(ui, "🔇");
+        plain_head(ui, "⏺");
         ui.end_row();
         let now = sys.last_seen;
         let name_width = sys.name_width;
@@ -524,6 +544,7 @@ fn radios(ui: &mut Ui, sys: &mut SystemRecord, search: &str) -> bool {
             ui.label(crate::panels::clock((now - r.last_seen).max(0.0)));
             ui.label(if r.encrypted { "🔒" } else { "" });
             dirty |= ui.checkbox(&mut r.lockout, "").on_hover_text("lock out").changed();
+            dirty |= record_button(ui, &mut r.record);
             ui.end_row();
         }
         ui.data_mut(|d| d.insert_temp(sort_id, by));

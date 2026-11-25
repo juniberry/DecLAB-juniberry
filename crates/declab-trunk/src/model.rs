@@ -131,6 +131,8 @@ pub struct TalkgroupRecord {
     /// 0..=9, higher wins when followers contend.
     pub priority: u8,
     pub lockout: bool,
+    /// Record this talkgroup's calls to WAV when followed.
+    pub record: bool,
     /// Calls carried (a transmission).
     pub calls: u32,
     /// Time on the air, seconds.
@@ -157,6 +159,8 @@ pub struct RadioRecord {
     pub follow: FollowChoice,
     pub priority: u8,
     pub lockout: bool,
+    /// Record this radio's calls to WAV when followed.
+    pub record: bool,
     pub calls: u32,
     pub talk_s: f64,
     /// The group it last talked on, if any.

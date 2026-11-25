@@ -70,6 +70,8 @@ pub struct Following {
     pub wanted: std::time::Instant,
     /// Its decoder last had a call.
     pub busy: std::time::Instant,
+    /// Its audio is being written to a WAV (trunk per-call recording).
+    pub recording: bool,
 }
 
 /// What the rail shows of one VFO.

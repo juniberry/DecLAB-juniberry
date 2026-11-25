@@ -72,6 +72,11 @@ struct ActiveCall {
     emergency: bool,
     /// The decoder index of the control channel that granted it.
     dec: usize,
+    /// The call is on the control carrier's own timeslots (TETRA): follow by
+    /// focusing the decoder, not by opening a new VFO.
+    same_carrier: bool,
+    /// The protocol's call id, when it has one (TETRA).
+    call: Option<u32>,
     wanted: Instant,
 }
 use declab_io::{IqFileReader, IqSource, format_from_path, name_hint};
@@ -887,6 +892,8 @@ impl App {
             c.emergency = g.emergency;
             c.dec = dec;
             c.system = system;
+            c.same_carrier = g.channel.same_carrier;
+            c.call = g.call;
             return;
         }
         active.push(ActiveCall {
@@ -898,6 +905,8 @@ impl App {
             encrypted: g.encrypted,
             emergency: g.emergency,
             dec,
+            same_carrier: g.channel.same_carrier,
+            call: g.call,
             wanted: now,
         });
     }
@@ -908,9 +917,56 @@ impl App {
         if let Some(hz) = g.channel.hz {
             return Some(hz);
         }
+        if g.channel.same_carrier {
+            return (g.identity.control_hz != 0.0).then_some(g.identity.control_hz);
+        }
         let lpcn = g.channel.lpcn?;
         let key = declab_trunk::key::system_key(&g.identity);
         self.trunk.systems.get(&key)?.band_plan.resolve(lpcn)
+    }
+
+    /// Whether a call's talkgroup (or radio) has per-call recording turned on.
+    fn call_recorded(&self, call: &ActiveCall) -> bool {
+        let Some(sys) = self.trunk.systems.get(&call.system) else { return false };
+        if let Some(g) = call.group {
+            return sys.talkgroups.get(&g).is_some_and(|t| t.record);
+        }
+        if let Some(s) = call.source {
+            return sys.radios.get(&s).is_some_and(|r| r.record);
+        }
+        false
+    }
+
+    /// A collision-free WAV path for a call: `<config>/recordings/
+    /// <system>-<id>-<epoch-ms>.wav`.
+    fn trunk_record_path(&self, call: &ActiveCall) -> Option<PathBuf> {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let base = declab_trunk::persist::dir()?;
+        let dir = base.parent().unwrap_or(&base).join("recordings");
+        std::fs::create_dir_all(&dir).ok()?;
+        let id = call.group.or(call.source).unwrap_or(0);
+        let millis = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_millis();
+        let stem = format!("{}-{id}-{millis}", call.system.file_stem());
+        let mut path = dir.join(format!("{stem}.wav"));
+        let mut n = 2;
+        while path.exists() {
+            path = dir.join(format!("{stem}-{n}.wav"));
+            n += 1;
+        }
+        Some(path)
+    }
+
+    /// Finish any open per-call recordings (called before the host goes away).
+    fn close_recordings(&self) {
+        if let Some(h) = &self.host {
+            for s in &self.slots {
+                if s.follow.as_ref().is_some_and(|f| f.recording) {
+                    if let Some(v) = s.vid {
+                        let _ = h.write_vfo_audio(v, None);
+                    }
+                }
+            }
+        }
     }
 
     /// Open and close follower VFOs from the active grants, honouring each
@@ -960,6 +1016,18 @@ impl App {
                 }
             };
             let Some((priority, label)) = decided else { continue };
+            // A same-carrier call (TETRA) lives on the control carrier's
+            // timeslots, not a new frequency: focus the control decoder rather
+            // than opening a follower VFO.
+            if call.same_carrier {
+                if let (Some(vid), Some(call_id)) =
+                    (self.slots.get(call.dec).and_then(|s| s.vid), call.call)
+                    && let Some(h) = &self.host
+                {
+                    h.vfo_command(vid, declab_api::Command::Trunk(declab_api::TrunkCommand::FocusCall(Some(call_id))));
+                }
+                continue;
+            }
             // Refresh a VFO already on the channel.
             let near = |s: &vfo::Slot| (s.chan_hz - call.hz).abs() < 2_000.0;
             if let Some(s) = self.slots.iter_mut().find(|s| near(s)) {
@@ -1010,6 +1078,18 @@ impl App {
             }
             let lock = if call.encrypted { " (encrypted)" } else { "" };
             self.follow_note(format!("{label}{lock} on {mhz:.5} MHz"));
+            // Start a per-call WAV if the talkgroup (or radio) asks for one.
+            let mut recording = false;
+            if self.call_recorded(&call) {
+                if let Some(path) = self.trunk_record_path(&call)
+                    && let (Some(h), Some(v)) = (&self.host, self.slots[i].vid)
+                {
+                    match h.write_vfo_audio(v, Some(path)) {
+                        Ok(()) => recording = true,
+                        Err(e) => self.follow_note(format!("{label}: could not record: {e}")),
+                    }
+                }
+            }
             self.slots[i].follow = Some(vfo::Following {
                 label,
                 encrypted: call.encrypted,
@@ -1019,6 +1099,7 @@ impl App {
                 priority,
                 wanted: now,
                 busy: now,
+                recording,
             });
         }
         // Calls over: closed from the end so the indices hold.
@@ -1062,6 +1143,12 @@ impl App {
     fn remove_slot(&mut self, i: usize) {
         if self.slots.len() <= 1 || i >= self.slots.len() {
             return;
+        }
+        // Finish a per-call recording before the VFO goes.
+        if self.slots[i].follow.as_ref().is_some_and(|f| f.recording) {
+            if let (Some(h), Some(v)) = (&self.host, self.slots[i].vid) {
+                let _ = h.write_vfo_audio(v, None);
+            }
         }
         if let (Some(h), Some(v)) = (&mut self.host, self.slots[i].vid) {
             h.remove_vfo(v);
@@ -1478,6 +1565,7 @@ impl App {
     fn stop(&mut self) {
         self.opt = None;
         self.tv.reset();
+        self.close_recordings();
         self.host = None;
         for s in &mut self.slots {
             s.vid = None;
@@ -2637,6 +2725,7 @@ impl App {
 impl eframe::App for App {
     /// A final, best-effort write of any changed trunk records on shutdown.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.close_recordings();
         self.save_trunk();
     }
 

@@ -15,8 +15,8 @@ use crate::heard::HeardList;
 
 use declab_api::{
     Audio, Block, Card, Decoder, DecoderFactory, DecoderInfo, Family, Gauge, GrantKind, InputSpec,
-    Iq, Lock, NearbyCell, Sink, TrunkChannel, TrunkGrant, TrunkIdentity, TrunkProtocol, TrunkSignal,
-    TrunkStatus,
+    Iq, Lock, NearbyCell, Sink, TrunkChannel, TrunkCommand, TrunkGrant, TrunkIdentity, TrunkProtocol,
+    TrunkSignal, TrunkStatus,
 };
 use declab_pmr::tetra::mac::{self, Address, ChanAlloc, Neighbour, Signal, Sync, SysInfo};
 use declab_pmr::tetra::receiver::RATE;
@@ -110,6 +110,8 @@ struct Tetra {
     last_status: Option<TrunkStatus>,
     /// The timeslot whose speech is being played, and when it last spoke.
     playing: Option<(u8, f64)>,
+    /// The call the follow controller is focusing (FocusCall).
+    focus: Option<u16>,
     codec: Acelp,
     recent: VecDeque<(String, String)>,
     last_other: Vec<String>,
@@ -141,6 +143,7 @@ impl Tetra {
             control_hz: 0.0,
             last_status: None,
             playing: None,
+            focus: None,
             codec: Acelp::new(),
             recent: VecDeque::new(),
             last_other: Vec::new(),
@@ -188,9 +191,14 @@ impl Tetra {
         };
         let slot = c.timeslot.map_or(String::new(), |t| format!("TS{}", t + 1));
         let from = c.from.map(|f| f.to_string());
+        let group = if self.focus == Some(id) {
+            format!("▶ {}", c.group)
+        } else {
+            c.group.clone()
+        };
         self.heard.talk(
             self.now_s,
-            &c.group,
+            &group,
             &slot,
             from.as_deref(),
             c.encrypted,
@@ -711,11 +719,20 @@ fn sds_text(kind: u8, data: &[u8], bits: usize) -> String {
 
 impl Decoder for Tetra {
     fn command(&mut self, cmd: declab_api::Command, out: &mut Sink) {
-        if let declab_api::Command::Set { key, value } = cmd {
-            match (key.as_str(), value.parse::<f32>()) {
-                ("snr_gate", Ok(db)) => self.rx.snr_gate_db = db.clamp(0.0, 20.0),
-                _ => out.log(format!("tetra: no setting {key:?} = {value:?}")),
+        match cmd {
+            declab_api::Command::Set { key, value } => {
+                match (key.as_str(), value.parse::<f32>()) {
+                    ("snr_gate", Ok(db)) => self.rx.snr_gate_db = db.clamp(0.0, 20.0),
+                    _ => out.log(format!("tetra: no setting {key:?} = {value:?}")),
+                }
             }
+            declab_api::Command::Trunk(TrunkCommand::FocusCall(call)) => {
+                self.focus = call.map(|c| c as u16);
+                if let Some(c) = call {
+                    out.log(format!("focus call {c}"));
+                }
+            }
+            _ => {}
         }
     }
 
@@ -739,6 +756,7 @@ impl Decoder for Tetra {
         self.neighbours.clear();
         self.sysinfo = None;
         self.playing = None;
+        self.focus = None;
         self.points.clear();
         self.last_status = None;
     }
@@ -811,5 +829,15 @@ mod tests {
         );
         assert!(has("SDS from 9001 to 4000123: \"ok\""), "{log:#?}");
         assert!(has("status 0x8002 from 2000 to 4000123"), "{log:#?}");
+    }
+
+    #[test]
+    fn focus_call_command_is_accepted() {
+        let mut d = Factory.create();
+        let mut sink = Sink::default();
+        d.command(declab_api::Command::Trunk(TrunkCommand::FocusCall(Some(77))), &mut sink);
+        assert!(sink.log.iter().any(|l| l == "focus call 77"), "{:?}", sink.log);
+        // Clearing the focus is silent.
+        d.command(declab_api::Command::Trunk(TrunkCommand::FocusCall(None)), &mut sink);
     }
 }

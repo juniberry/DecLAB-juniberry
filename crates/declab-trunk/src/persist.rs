@@ -147,6 +147,7 @@ fn fill_talkgroup(tg: &mut TalkgroupRecord, _field: &str, pairs: &Pairs) {
     tg.follow = get("follow").and_then(parse_follow).unwrap_or_default();
     tg.priority = get("priority").and_then(|v| v.parse().ok()).unwrap_or(0);
     tg.lockout = get("lockout").is_some_and(|v| v == "1");
+    tg.record = get("record").is_some_and(|v| v == "1");
     tg.calls = get("calls").and_then(|v| v.parse().ok()).unwrap_or(0);
     tg.air_s = get("air_s").and_then(|v| v.parse().ok()).unwrap_or(0.0);
     tg.first_seen = get("first_seen").and_then(|v| v.parse().ok()).unwrap_or(0.0);
@@ -165,6 +166,7 @@ fn fill_radio(r: &mut RadioRecord, _field: &str, pairs: &Pairs) {
     r.follow = get("follow").and_then(parse_follow).unwrap_or_default();
     r.priority = get("priority").and_then(|v| v.parse().ok()).unwrap_or(0);
     r.lockout = get("lockout").is_some_and(|v| v == "1");
+    r.record = get("record").is_some_and(|v| v == "1");
     r.calls = get("calls").and_then(|v| v.parse().ok()).unwrap_or(0);
     r.talk_s = get("talk_s").and_then(|v| v.parse().ok()).unwrap_or(0.0);
     r.group = get("group").and_then(|v| v.parse().ok());
@@ -216,6 +218,7 @@ pub fn save(sys: &SystemRecord) -> std::io::Result<()> {
         put(&mut out, &format!("talkgroup.{id}.follow"), follow(&tg.follow));
         put(&mut out, &format!("talkgroup.{id}.priority"), &tg.priority.to_string());
         put(&mut out, &format!("talkgroup.{id}.lockout"), if tg.lockout { "1" } else { "0" });
+        put(&mut out, &format!("talkgroup.{id}.record"), if tg.record { "1" } else { "0" });
         put(&mut out, &format!("talkgroup.{id}.calls"), &tg.calls.to_string());
         put(&mut out, &format!("talkgroup.{id}.air_s"), &format!("{:.3}", tg.air_s));
         put(&mut out, &format!("talkgroup.{id}.first_seen"), &format!("{:.3}", tg.first_seen));
@@ -231,6 +234,7 @@ pub fn save(sys: &SystemRecord) -> std::io::Result<()> {
         put(&mut out, &format!("radio.{id}.follow"), follow(&r.follow));
         put(&mut out, &format!("radio.{id}.priority"), &r.priority.to_string());
         put(&mut out, &format!("radio.{id}.lockout"), if r.lockout { "1" } else { "0" });
+        put(&mut out, &format!("radio.{id}.record"), if r.record { "1" } else { "0" });
         put(&mut out, &format!("radio.{id}.calls"), &r.calls.to_string());
         put(&mut out, &format!("radio.{id}.talk_s"), &format!("{:.3}", r.talk_s));
         if let Some(g) = r.group {
@@ -346,6 +350,7 @@ mod tests {
             follow: FollowChoice::Always,
             priority: 7,
             lockout: false,
+            record: true,
             calls: 12,
             air_s: 34.5,
             first_seen: 1.0,
@@ -383,6 +388,7 @@ mod tests {
         assert_eq!(tg.confidence, Confidence::Confirmed);
         assert_eq!(tg.follow, FollowChoice::Always);
         assert_eq!(tg.priority, 7);
+        assert!(tg.record);
         assert_eq!(tg.calls, 12);
         let r = &loaded.radios[&1234];
         assert_eq!(r.name, "Engine 12");

@@ -316,8 +316,8 @@ fn talkgroups(ui: &mut Ui, sys: &mut SystemRecord, search: &str) -> bool {
         });
         for r in rows {
             dirty |= follow_button(ui, &mut r.follow);
-            ui.label(RichText::new(format!("TG {}", r.id)).color(if r.encrypted { GREY } else { TEXT }));
-            dirty |= name_cell(ui, &mut r.name, &r.alias, &format!("TG {}", r.id), name_width);
+            ui.label(RichText::new(r.id.to_string()).color(if r.encrypted { GREY } else { TEXT }));
+            dirty |= name_cell(ui, &mut r.name, &r.alias, &r.id.to_string(), name_width);
             dirty |= ui.add(egui::DragValue::new(&mut r.priority).range(0..=9).speed(0.1)).changed();
             ui.label(r.radios_seen.len().to_string());
             ui.label(crate::panels::clock((now - r.last_seen).max(0.0)));

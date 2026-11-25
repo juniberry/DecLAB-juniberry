@@ -2987,12 +2987,15 @@ impl eframe::App for App {
                     .with_title("DecLAB · Trunking")
                     .with_inner_size([780.0, 520.0])
                     .with_min_inner_size([360.0, 300.0])
-                    .with_resizable(true),
+                    .with_resizable(true)
+                    .with_transparent(false),
                 |ui, _class| {
                     close_requested = ui.ctx().input(|i| i.viewport().close_requested());
-                    let r = self.trunk_page.show(ui, &mut self.trunk);
-                    close = r.0;
-                    dirty = r.1;
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let r = self.trunk_page.show(ui, &mut self.trunk);
+                        close = r.0;
+                        dirty = r.1;
+                    });
                 },
             );
             self.trunk_page.open = !close && !close_requested;

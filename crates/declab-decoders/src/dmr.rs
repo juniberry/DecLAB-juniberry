@@ -19,12 +19,13 @@ use std::collections::VecDeque;
 use crate::heard::{HeardList, LastCall};
 
 use declab_api::{
-    Audio, Block, Card, DataPacket, Decoder, DecoderFactory, DecoderInfo, Family, Gauge, InputSpec,
-    Iq, Location, Lock, Sink,
+    Audio, Block, Card, DataPacket, Decoder, DecoderFactory, DecoderInfo, Family, Gauge, GrantKind,
+    InputSpec, Iq, Location, Lock, Sink, TrunkChannel, TrunkGrant, TrunkIdentity, TrunkProtocol,
+    TrunkStatus,
 };
 use declab_pmr::dmr::data::Packet;
 use declab_pmr::dmr::lrrp::{self, Lrrp};
-use declab_pmr::dmr::pdu::{Csbk, FullLc, ShortLc};
+use declab_pmr::dmr::pdu::{Csbk, FullLc, GrantKind as DmrGrantKind, ShortLc, SysCode};
 use declab_pmr::dmr::receiver::{RATE, SNR_GATE_DB};
 use declab_pmr::dmr::{Event, Receiver, Source};
 use declab_pmr::fsk4::Detector;
@@ -166,6 +167,12 @@ struct Dmr {
     system: Option<String>,
     /// What the signalling says about the system (manufacturer, trunking).
     kind: SystemKind,
+    /// The Tier III system identity code, from C_ALOHA/C_BCAST.
+    syscode: Option<SysCode>,
+    /// The channel's RF frequency (the block's 0 Hz), Hz.
+    control_hz: f64,
+    /// The last trunk status sent, to avoid repeating it.
+    last_status: Option<TrunkStatus>,
     /// LRRP location reports decoded.
     locations: u64,
     heard: HeardList,
@@ -207,6 +214,18 @@ fn slot_name(s: u8) -> &'static str {
     if s == 0 { "TS1" } else { "TS2" }
 }
 
+/// A DMR grant kind to the trunk API's kind.
+fn grant_kind(k: DmrGrantKind) -> GrantKind {
+    use DmrGrantKind::*;
+    match k {
+        TalkgroupVoice => GrantKind::GroupVoice,
+        BroadcastVoice => GrantKind::Broadcast,
+        PrivateVoice | DuplexPrivateVoice => GrantKind::PrivateVoice,
+        TalkgroupData | TalkgroupDataMulti => GrantKind::GroupData,
+        PrivateData | DuplexPrivateData | PrivateDataMulti => GrantKind::PrivateData,
+    }
+}
+
 impl Dmr {
     fn new() -> Self {
         let mut rx = Receiver::new(Detector::Discriminator);
@@ -218,6 +237,9 @@ impl Dmr {
             last_csbk: Vec::new(),
             system: None,
             kind: SystemKind::default(),
+            syscode: None,
+            control_hz: 0.0,
+            last_status: None,
             locations: 0,
             heard: HeardList::default(),
             recent: VecDeque::new(),
@@ -231,6 +253,22 @@ impl Dmr {
             pcm8: Vec::with_capacity(3 * ambe2::FRAME),
             pcm48: Vec::with_capacity(18 * ambe2::FRAME),
             last_call: None,
+        }
+    }
+
+    /// The Tier III identity as it stands, for the trunk store.
+    fn identity(&self) -> TrunkIdentity {
+        let (net, site) = self.syscode.map_or((None, None), |s| {
+            let (n, st) = s.net_site();
+            (Some(n), u8::try_from(st + 1).ok())
+        });
+        TrunkIdentity {
+            protocol: TrunkProtocol::DmrTier3,
+            system_id: net,
+            site,
+            color_code: self.rx.stats.colour_code,
+            control_hz: self.control_hz,
+            ..TrunkIdentity::default()
         }
     }
 
@@ -348,6 +386,32 @@ impl Dmr {
     fn csbk(&mut self, slot: u8, csbk: Csbk, out: &mut Sink) {
         match csbk {
             Csbk::Other { opcode, fid, .. } => self.kind.fid(fid, Some(opcode)),
+            Csbk::Aloha { syscode, .. } | Csbk::Bcast { syscode, .. } => {
+                self.kind.tier3 = true;
+                self.syscode = Some(syscode);
+            }
+            Csbk::Grant { kind, lpcn, slot: gslot, emergency, target, source, .. } => {
+                self.kind.tier3 = true;
+                let group = kind.to_group();
+                out.trunk.grants.push(TrunkGrant {
+                    identity: self.identity(),
+                    kind: grant_kind(kind),
+                    group: group.then_some(target),
+                    source: Some(source),
+                    target: if group { None } else { Some(target) },
+                    channel: TrunkChannel {
+                        hz: None,
+                        raw: format!("LPCN {lpcn} TS{}", gslot + 1),
+                        slot: Some(gslot),
+                        same_carrier: false,
+                    },
+                    encrypted: false,
+                    emergency,
+                    priority: None,
+                    call: None,
+                    at_s: self.now_s,
+                });
+            }
             _ => self.kind.tier3 = true,
         }
         // Grants are news every time; for the rest, only a change is.
@@ -514,6 +578,24 @@ impl Dmr {
             Some(_) if self.calls.iter().any(Option::is_some) || st.csbks > 0 => Lock::Locked,
             Some(_) => Lock::Synced,
         };
+        // A Tier III control channel's status, sent only while it is locked
+        // (or just after), so an idle repeater does not mint a system.
+        let cc = st.csbks > 0 && self.calls.iter().all(Option::is_none) && source.is_some();
+        let had = self.last_status.as_ref().is_some_and(|s| s.locked);
+        if cc || had {
+            let status = TrunkStatus {
+                identity: self.identity(),
+                locked: cc,
+                control_hz: self.control_hz,
+                since_s: self.now_s,
+                quality: None,
+                control_frames: st.csbks,
+            };
+            if self.last_status.as_ref() != Some(&status) {
+                self.last_status = Some(status.clone());
+                out.trunk.status = Some(status);
+            }
+        }
         if let Some(tap) = self.rx.tap_mut() {
             self.sym_hist.extend(tap.drain(..));
         }
@@ -638,6 +720,7 @@ impl Decoder for Dmr {
     fn process(&mut self, block: &Block<'_>, out: &mut Sink) {
         self.rx.process(block.iq, &mut self.events);
         self.now_s = (block.first_sample + block.iq.len() as u64) as f64 / block.tuning.sample_rate;
+        self.control_hz = block.tuning.center_hz;
         self.take_events(out);
         self.since_report += block.iq.len();
         if self.since_report as f64 >= block.tuning.sample_rate / 10.0 {
@@ -655,6 +738,8 @@ impl Decoder for Dmr {
         self.last_call = None;
         self.playing = None;
         self.sym_hist.clear();
+        self.syscode = None;
+        self.last_status = None;
     }
 }
 
@@ -733,6 +818,7 @@ mod tests {
         };
         let mut card = None;
         let mut sound = Vec::new();
+        let mut trunk_grants = Vec::new();
         for (n, chunk) in iq.chunks(2_400).enumerate() {
             let block = Block {
                 iq: chunk,
@@ -745,6 +831,7 @@ mod tests {
             d.process(&block, &mut sink);
             log.append(&mut sink.log);
             card = sink.card.or(card);
+            trunk_grants.append(&mut sink.trunk.grants);
             for a in sink.audio {
                 assert_eq!((a.sample_rate, a.channels), (48_000, 1));
                 sound.extend(a.samples);
@@ -770,6 +857,17 @@ mod tests {
             log.iter()
                 .any(|l| l.starts_with("system: C_SYS_Parms Small net 12 site 5")),
             "{log:#?}"
+        );
+        // The Tier III grant is reported for the trunk store, too.
+        assert!(
+            trunk_grants.iter().any(|g| {
+                g.kind == declab_api::GrantKind::GroupVoice
+                    && g.group == Some(91)
+                    && g.source == Some(2_345_678)
+                    && g.channel.slot == Some(1)
+                    && g.identity.protocol == TrunkProtocol::DmrTier3
+            }),
+            "{trunk_grants:?}"
         );
         assert!(card.is_some());
         // 18 voice frames of 20 ms, at 48 kHz, and not silent.

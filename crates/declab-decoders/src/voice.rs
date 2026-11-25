@@ -210,6 +210,16 @@ impl Decoder for Voice {
             out.ip.append(&mut m.sink.ip);
             // A control channel's grants, from whichever mode heard them.
             out.follow.append(&mut m.sink.follow);
+            // Trunk reports: events merge; the status is the first mode that
+            // reports one (the mode on the air).
+            let t = &mut m.sink.trunk;
+            out.trunk.grants.append(&mut t.grants);
+            out.trunk.calls.append(&mut t.calls);
+            out.trunk.aliases.append(&mut t.aliases);
+            out.trunk.sites.append(&mut t.sites);
+            if out.trunk.status.is_none() {
+                out.trunk.status = t.status.take();
+            }
         }
         // Keep the mode that is on the air while it stays locked; else take
         // whichever has locked.
@@ -313,7 +323,7 @@ impl Decoder for Voice {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use declab_api::Tuning;
+    use declab_api::{GrantKind, TrunkProtocol, Tuning};
     use declab_pmr::dmr::Source;
     use declab_pmr::dmr::pdu::{FullLc, ServiceOptions, ShortLc};
     use declab_pmr::dmr::sim::{self as dsim, Repeater};
@@ -606,6 +616,47 @@ mod tests {
             !log.iter()
                 .any(|l| l.starts_with("NXDN") && l.contains("TG 91")),
             "{log:#?}"
+        );
+    }
+
+    #[test]
+    fn merges_trunk_reports_from_the_mode_on_the_air() {
+        // TETRA only: the combined decoder must carry its status and grants
+        // through to the host-facing sink, tagged as TETRA (not a phantom).
+        let mut cell = declab_pmr::tetra::sim::Cell::new(234, 1234, 17);
+        let (bits, _) = declab_pmr::tetra::sim::call(&mut cell, 9001, 4_000_123, 10);
+        let mut iq = declab_pmr::tetra::sim::modulate(&bits, RATE, 0.1);
+        declab_pmr::fsk4::add_noise(&mut iq, RATE, 18.0, 25_000.0, 150.0, 6);
+        let mut d = Factory.create();
+        let tuning = Tuning { center_hz: 0.0, sample_rate: RATE, generation: 0 };
+        let (mut status, mut grants) = (None, Vec::new());
+        for (n, chunk) in iq.chunks(7_200).enumerate() {
+            let block = Block {
+                iq: chunk,
+                tuning,
+                first_sample: n as u64 * 7_200,
+                dropped_before: 0,
+                live: false,
+            };
+            let mut sink = Sink::default();
+            d.process(&block, &mut sink);
+            if sink.trunk.status.is_some() {
+                status = sink.trunk.status;
+            }
+            grants.append(&mut sink.trunk.grants);
+        }
+        let st = status.expect("the merged decoder reports TETRA trunk status");
+        assert_eq!(st.identity.protocol, TrunkProtocol::Tetra, "{st:?}");
+        assert_eq!(st.identity.mcc, Some(234));
+        assert_eq!(st.identity.mnc, Some(1234));
+        assert!(
+            grants.iter().any(|g| {
+                g.identity.protocol == TrunkProtocol::Tetra
+                    && g.group == Some(9001)
+                    && g.source == Some(4_000_123)
+                    && g.kind == GrantKind::GroupVoice
+            }),
+            "{grants:?}"
         );
     }
 }

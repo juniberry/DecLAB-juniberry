@@ -12,8 +12,8 @@ use std::collections::{HashMap, VecDeque};
 use crate::heard::HeardList;
 
 use declab_api::{
-    Audio, Block, Card, Decoder, DecoderFactory, DecoderInfo, Family, Gauge, InputSpec, Iq, Lock,
-    Sink,
+    Audio, Block, Card, Decoder, DecoderFactory, DecoderInfo, Family, Gauge, GrantKind, InputSpec,
+    Iq, Lock, Sink, TrunkChannel, TrunkGrant, TrunkIdentity, TrunkProtocol, TrunkStatus,
 };
 use declab_pmr::p25::imbe_frame::ImbeFrame;
 use declab_pmr::p25::receiver::{RATE, SNR_GATE_DB};
@@ -97,6 +97,15 @@ struct P25 {
     bands: HashMap<u8, Band>,
     last_tsbk: Vec<Tsbk>,
     system: Option<String>,
+    /// The system identity, assembled from the TSBKs seen.
+    wacn: Option<u32>,
+    system_id: Option<u16>,
+    rfss: Option<u8>,
+    site: Option<u8>,
+    /// The channel's RF frequency (the block's 0 Hz), Hz.
+    control_hz: f64,
+    /// The last status sent, to avoid repeating it.
+    last_status: Option<TrunkStatus>,
     recent: VecDeque<(String, String)>,
     now_s: f64,
     heard: HeardList,
@@ -122,6 +131,12 @@ impl P25 {
             bands: HashMap::new(),
             last_tsbk: Vec::new(),
             system: None,
+            wacn: None,
+            system_id: None,
+            rfss: None,
+            site: None,
+            control_hz: 0.0,
+            last_status: None,
             recent: VecDeque::new(),
             now_s: 0.0,
             heard: HeardList::default(),
@@ -246,28 +261,118 @@ impl P25 {
         }
     }
 
+    /// The system identity as it stands. The store crate fills the stable
+    /// key; here only the fields the TSBKs have revealed.
+    fn identity(&self) -> TrunkIdentity {
+        TrunkIdentity {
+            protocol: TrunkProtocol::P25,
+            wacn: self.wacn,
+            system_id: self.system_id,
+            rfss: self.rfss,
+            site: self.site,
+            nac: self.rx.stats.nac,
+            control_hz: self.control_hz,
+            ..TrunkIdentity::default()
+        }
+    }
+
+    /// A grant as a trunk event, for the store. The `Follow` path above stays
+    /// for the old behaviour; the two run side by side until it is removed.
+    fn trunk_grant(
+        &self,
+        kind: GrantKind,
+        band: u8,
+        channel: u16,
+        group: Option<u32>,
+        source: Option<u32>,
+        target: Option<u32>,
+        encrypted: bool,
+        emergency: bool,
+        out: &mut Sink,
+    ) {
+        let hz = self.bands.get(&band).map(|b| b.downlink_hz(channel));
+        out.trunk.grants.push(TrunkGrant {
+            identity: self.identity(),
+            kind,
+            group,
+            source,
+            target,
+            channel: TrunkChannel {
+                hz,
+                raw: self.channel(band, channel),
+                slot: None,
+                same_carrier: false,
+            },
+            encrypted,
+            emergency,
+            priority: None,
+            call: None,
+            at_s: self.now_s,
+        });
+    }
+
     fn tsbk(&mut self, t: Tsbk, out: &mut Sink) {
         if let Tsbk::Iden { id, band } = t {
             self.bands.insert(id, band);
         }
         match t {
-            Tsbk::GroupGrant { opts, band, channel, group, .. } => {
+            Tsbk::GroupGrant { opts, band, channel, group, source } => {
                 self.follow(band, channel, format!("TG {group}"), opts.encrypted(), out);
+                self.trunk_grant(
+                    GrantKind::GroupVoice,
+                    band,
+                    channel,
+                    Some(u32::from(group)),
+                    Some(source),
+                    None,
+                    opts.encrypted(),
+                    opts.emergency(),
+                    out,
+                );
             }
             Tsbk::UnitGrant { band, channel, target, source } => {
                 self.follow(band, channel, format!("{source} → {target}"), false, out);
+                self.trunk_grant(
+                    GrantKind::PrivateVoice,
+                    band,
+                    channel,
+                    None,
+                    Some(source),
+                    Some(target),
+                    false,
+                    false,
+                    out,
+                );
             }
             Tsbk::GroupGrantUpdate { a, b } => {
                 for (band, ch, group) in std::iter::once(a).chain(b) {
                     self.follow(band, ch, format!("TG {group}"), false, out);
+                    self.trunk_grant(
+                        GrantKind::GroupVoice,
+                        band,
+                        ch,
+                        Some(u32::from(group)),
+                        None,
+                        None,
+                        false,
+                        false,
+                        out,
+                    );
                 }
             }
             Tsbk::NetStatus { wacn, system, .. } => {
+                self.wacn = Some(wacn);
+                self.system_id = Some(system);
                 // Phase 2 traffic channels are scrambled with WACN, system
                 // and the NAC: hand the seed to them.
                 if let Some(nac) = self.rx.stats.nac {
                     declab_pmr::p25p2::receiver::remember_seed(declab_pmr::p25p2::scramble::seed(wacn, system, nac));
                 }
+            }
+            Tsbk::RfssStatus { system, rfss, site, .. } => {
+                self.system_id = Some(system);
+                self.rfss = Some(rfss);
+                self.site = Some(site);
             }
             _ => {}
         }
@@ -363,6 +468,25 @@ impl P25 {
             (true, Some(_)) => Lock::Locked,
             (true, None) => Lock::Synced,
         };
+        // A control channel's status, sent only while it is locked (or when
+        // it just unlocked): an unlocked mode must not mint a system from the
+        // channel frequency alone.
+        let cc = st.locked && st.duid == Some(7);
+        let had = self.last_status.as_ref().is_some_and(|s| s.locked);
+        if cc || had {
+            let status = TrunkStatus {
+                identity: self.identity(),
+                locked: cc,
+                control_hz: self.control_hz,
+                since_s: self.now_s,
+                quality: None,
+                control_frames: st.frames,
+            };
+            if self.last_status.as_ref() != Some(&status) {
+                self.last_status = Some(status.clone());
+                out.trunk.status = Some(status);
+            }
+        }
         if let Some(tap) = self.rx.tap_mut() {
             self.sym_hist.extend(tap.drain(..));
         }
@@ -458,6 +582,7 @@ impl Decoder for P25 {
     fn process(&mut self, block: &Block<'_>, out: &mut Sink) {
         self.rx.process(block.iq, &mut self.events);
         self.now_s = (block.first_sample + block.iq.len() as u64) as f64 / block.tuning.sample_rate;
+        self.control_hz = block.tuning.center_hz;
         self.take_events(out);
         self.since_report += block.iq.len();
         if self.since_report as f64 >= block.tuning.sample_rate / 10.0 {
@@ -472,6 +597,11 @@ impl Decoder for P25 {
         self.heard.clear();
         self.call = None;
         self.sym_hist.clear();
+        self.wacn = None;
+        self.system_id = None;
+        self.rfss = None;
+        self.site = None;
+        self.last_status = None;
     }
 }
 
@@ -511,6 +641,7 @@ mod tests {
         sim::add_noise(&mut iq, RATE, 20.0, 200.0, 4);
         let mut d = Factory.create();
         let (mut log, mut sound, mut follow) = (Vec::new(), 0usize, Vec::new());
+        let mut trunk_grants = Vec::new();
         let tuning = Tuning {
             center_hz: 0.0,
             sample_rate: RATE,
@@ -528,13 +659,20 @@ mod tests {
             d.process(&block, &mut sink);
             log.append(&mut sink.log);
             follow.append(&mut sink.follow);
+            trunk_grants.append(&mut sink.trunk.grants);
             sound += sink.audio.iter().map(|a| a.samples.len()).sum::<usize>();
         }
         // Each grant after the band is known asks for the call to be
-        // followed.
+        // followed, and is also reported as a trunk grant for the store.
         assert!(
             follow.iter().any(|f| (f.hz - 851_106_250.0).abs() < 1.0 && f.label == "TG 101" && !f.encrypted),
             "{follow:?}"
+        );
+        assert!(
+            trunk_grants
+                .iter()
+                .any(|g| g.group == Some(101) && g.source == Some(77) && g.channel.hz.is_some()),
+            "{trunk_grants:?}"
         );
         assert!(
             log.iter().any(|l| l == "group call TG 101 from 1234567"),

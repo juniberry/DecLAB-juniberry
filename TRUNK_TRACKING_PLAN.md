@@ -36,6 +36,46 @@ Decisions confirmed by the user:
 - Banner: **on discovery of a new system** — the first time a system key is
   seen in the store — not on every re-lock.
 
+## Progress log
+
+- **M0 (foundations + P25 read-only)** — done. API trunk types, `Sink::trunk`,
+  `Command::Trunk`; engine queue + `Host::take_trunk`/`take_all_trunk`;
+  `crates/declab-trunk` (model, store, key, persist); P25 status+grants; GUI
+  trunk page; persistence with debounced save.
+- **M1 (rules + selective follow)** — done. `rules::follow_priority`, per-record
+  `follow`/`priority`/`lockout`, per-system `FollowRules` (default selected);
+  editable trunk UI; `trunk_follow` replaced `follow_calls`; follower role
+  restored across restart and released on decoder change.
+- **M5 (TETRA)** — emission done, follow not yet. TETRA emits `TrunkStatus`
+  (protocol, MCC/MNC/colour/LA) and same-carrier grants from D-SETUP; data
+  populates. `FocusCall` (call focus) and per-call recording remain.
+- **M3 (DMR Tier III)** — emission done, band plan/follow not yet. Grants
+  (LPCN/slot, group/private, source, emergency) and control-channel status
+  (SysCode net/site + colour code) emit. LPCN→Hz (`Chan_Freq`) and following
+  remain.
+- **M2 (full UX)** — partial. Inline name editing (with OTA-alias hint), a
+  free-text search over talkgroups/radios, a user-resizable name column
+  (drag the ⇔ handle, width persisted per system as `ui.name_width`), and
+  sortable column headers (click to sort by id, name, priority, radios/TG,
+  last) are done. Tags, notes, History/Signalling tabs and CSV import/export
+  remain.
+- **Controller extraction** — done. `declab-trunk/src/controller.rs`:
+  `choose_victim` (priority preemption) and `stale` (hang), used by the GUI,
+  with tests.
+- **Tests** — `declab-trunk` (13): store ingest, key, rules, persistence,
+  controller, multi-protocol isolation. `declab-decoders` (37): P25 grant,
+  TETRA status/grant, DMR grant, voice-adapter merge. `declab-engine` (3): trunk
+  queue end-to-end. `declab-gui` (46).
+- **Lifecycle/UI** — banner on new-system discovery (remembered via
+  `announced`, suppressed in screenshots); `stop()` clears the follow
+  controller's active grants; `on_exit` saves trunk records; the trunk
+  workspace is a separate native viewport (`show_viewport_immediate`), so it
+  moves independently of the main window instead of floating inside it.
+
+Remaining: M2 remainder (tags, notes, sortable headers, History/Signalling
+tabs, CSV), M2.5 P25 phase 2 LCCH, M3 DMR band plan + follow, M4 NXDN CAC,
+M5 TETRA `FocusCall`, M6 polish (recording completion, OTA aliases, CLI).
+
 ## 1. Goal
 
 Turn the current "follow a grant" behaviour into a real trunk-tracking

@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use declab_api::{
     Block, Card, Command, DataPacket, Decoder, DecoderFactory, Devices, Follow, Heard, InputSpec, Location, Lock, Measurement,
-    Picture, Service, Sink, Tuning, WaterfallRow,
+    Picture, Service, Sink, TrunkReport, Tuning, WaterfallRow,
 };
 use declab_core::{Iq, SampleFormat};
 use declab_dsp::{Ddc, Resampler};
@@ -286,6 +286,8 @@ struct VfoShared {
     follower: AtomicBool,
     /// Follow requests from its decoder not yet taken by the app.
     follow: Mutex<Vec<Follow>>,
+    /// Trunk reports from its decoder not yet taken by the app.
+    trunk: Mutex<Vec<TrunkReport>>,
     /// The primary VFO may retune the radio when its decoder asks (a
     /// decoder following a drifting signal); the others only move their own
     /// channel, since the radio is theirs too.
@@ -298,6 +300,7 @@ impl VfoShared {
             id,
             follower: AtomicBool::new(false),
             follow: Mutex::new(Vec::new()),
+            trunk: Mutex::new(Vec::new()),
             view: Mutex::new(DecoderView::default()),
             custom: Mutex::new(VecDeque::new()),
             mini_rows: Mutex::new(VecDeque::new()),
@@ -507,6 +510,19 @@ impl Host {
         self.vfos
             .iter()
             .flat_map(|v| std::mem::take(&mut *v.vs.follow.lock().unwrap()).into_iter().map(move |f| (v.id, f)))
+            .collect()
+    }
+
+    /// Trunk reports a VFO's decoder has made since the last call.
+    pub fn take_trunk(&self, id: VfoId) -> Vec<TrunkReport> {
+        self.vfo(id).map_or_else(Vec::new, |v| std::mem::take(&mut *v.vs.trunk.lock().unwrap()))
+    }
+
+    /// Trunk reports from every VFO since the last call, each with its VFO.
+    pub fn take_all_trunk(&self) -> Vec<(VfoId, TrunkReport)> {
+        self.vfos
+            .iter()
+            .flat_map(|v| std::mem::take(&mut *v.vs.trunk.lock().unwrap()).into_iter().map(move |r| (v.id, r)))
             .collect()
     }
 
@@ -1239,6 +1255,16 @@ fn worker_thread(
         if !sink.follow.is_empty() {
             let mut q = vs.follow.lock().unwrap();
             q.extend(sink.follow.drain(..));
+            let over = q.len().saturating_sub(64);
+            q.drain(..over);
+        }
+        // A trunk report may carry no events but a fresh status; send it
+        // whenever the decoder made one (status changes are the common case).
+        if sink.trunk.status.is_some() || !sink.trunk.grants.is_empty() || !sink.trunk.calls.is_empty()
+            || !sink.trunk.aliases.is_empty() || !sink.trunk.sites.is_empty()
+        {
+            let mut q = vs.trunk.lock().unwrap();
+            q.push(std::mem::take(&mut sink.trunk));
             let over = q.len().saturating_sub(64);
             q.drain(..over);
         }

@@ -59,7 +59,13 @@ pub struct Following {
     /// The call ("TG 4001").
     pub label: String,
     pub encrypted: bool,
-    pub opened: std::time::Instant,
+    /// The system the grant came from, when known.
+    pub system: Option<declab_trunk::SystemKey>,
+    /// The talkgroup and radio the call is on, when known.
+    pub group: Option<u32>,
+    pub unit: Option<u32>,
+    /// 0..=9, higher wins when followers contend.
+    pub priority: u8,
     /// The control channel last granted it (grants repeat while it stands).
     pub wanted: std::time::Instant,
     /// Its decoder last had a call.
@@ -85,8 +91,6 @@ pub struct Row {
 
 /// What was clicked in the rail.
 pub enum Act {
-    /// The "follow calls" switch was flipped.
-    FollowChanged,
     Select(usize),
     ToggleMute(usize),
     Remove(usize),
@@ -130,7 +134,6 @@ pub fn rail(
     selected: usize,
     open: &mut bool,
     max: usize,
-    follow: &mut bool,
     notes: &std::collections::VecDeque<String>,
 ) -> Vec<Act> {
     let mut acts = Vec::new();
@@ -145,7 +148,7 @@ pub fn rail(
         )
         .show(ctx_ui, |ui| {
             if *open {
-                open_rail(ui, rows, selected, open, max, follow, notes, &mut acts);
+                open_rail(ui, rows, selected, open, max, notes, &mut acts);
             } else {
                 shut_rail(ui, rows, selected, open, max, &mut acts);
             }
@@ -160,7 +163,6 @@ fn open_rail(
     selected: usize,
     open: &mut bool,
     max: usize,
-    follow: &mut bool,
     notes: &std::collections::VecDeque<String>,
     acts: &mut Vec<Act>,
 ) {
@@ -196,19 +198,6 @@ fn open_rail(
                 row(ui, i, r, i == selected, rows.len() > 1, acts);
                 ui.add_space(6.0);
             }
-            ui.horizontal(|ui| {
-                ui.add_space(10.0);
-                if ui
-                    .checkbox(follow, "follow calls")
-                    .on_hover_text(
-                        "Open a VFO for each call a trunked control channel grants (P25), \
-                         and close it a few seconds after the call",
-                    )
-                    .changed()
-                {
-                    acts.push(Act::FollowChanged);
-                }
-            });
             for n in notes.iter().rev() {
                 ui.horizontal(|ui| {
                     ui.add_space(10.0);

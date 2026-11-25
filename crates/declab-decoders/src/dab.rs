@@ -489,6 +489,7 @@ impl Decoder for Dab {
             }
             Command::Set { key, value } => out.log(format!("dab: no setting {key:?} = {value:?}")),
             Command::Custom(_) => {}
+            Command::Trunk(_) => {}
         }
     }
 

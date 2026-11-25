@@ -1,0 +1,255 @@
+// made by CasualArclamp
+//! The trunk store: aggregates [`declab_api::TrunkReport`]s into per-system
+//! records.
+//!
+//! The GUI owns one store and feeds it every report drained from the host.
+//! The store is deliberately protocol-agnostic: it only needs the identity
+//! and the identifiers a report carries, so P25, DMR, NXDN and TETRA land in
+//! the same tables. Rule evaluation and follow decisions come later
+//! (`crate::rules`); this module only keeps the facts straight.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use declab_api::{GrantKind, TrunkAlias, TrunkGrant, TrunkIdentity, TrunkReport, TrunkStatus};
+
+use crate::key::system_key;
+use crate::model::{SystemKey, SystemRecord};
+
+/// The running store: one [`SystemRecord`] per system key.
+#[derive(Default)]
+pub struct TrunkStore {
+    pub systems: BTreeMap<SystemKey, SystemRecord>,
+}
+
+/// Copy the identity fields into a system record, preferring the first value
+/// seen for each field.
+fn update_identity(sys: &mut SystemRecord, id: &TrunkIdentity) {
+    sys.protocol = id.protocol;
+    if !id.system_name.is_empty() {
+        sys.system_name = id.system_name.clone();
+    }
+    if !id.site_name.is_empty() {
+        sys.site_name = id.site_name.clone();
+    }
+    sys.wacn = id.wacn.or(sys.wacn);
+    sys.system_id = id.system_id.or(sys.system_id);
+    sys.rfss = id.rfss.or(sys.rfss);
+    sys.site = id.site.or(sys.site);
+    sys.nac = id.nac.or(sys.nac);
+    sys.color_code = id.color_code.or(sys.color_code);
+    sys.mcc = id.mcc.or(sys.mcc);
+    sys.mnc = id.mnc.or(sys.mnc);
+    sys.location_area = id.location_area.or(sys.location_area);
+    if id.control_hz != 0.0 {
+        sys.control_hz = id.control_hz;
+    }
+}
+
+impl TrunkStore {
+    /// Fold one report into the store. Returns the keys of the systems the
+    /// report touched, so the UI can highlight them.
+    pub fn apply(&mut self, report: &TrunkReport) -> BTreeSet<SystemKey> {
+        let mut touched = BTreeSet::new();
+        if let Some(status) = &report.status {
+            self.apply_status(status);
+            touched.insert(system_key(&status.identity));
+        }
+        for g in &report.grants {
+            self.apply_grant(g);
+            touched.insert(system_key(&g.identity));
+        }
+        for a in &report.aliases {
+            self.apply_alias(a);
+            touched.insert(system_key(&a.identity));
+        }
+        touched
+    }
+
+    fn apply_status(&mut self, s: &TrunkStatus) {
+        let sys = self.system(&s.identity);
+        sys.locked = s.locked;
+        sys.control_hz = s.control_hz;
+        sys.since_s = s.since_s;
+        sys.quality = s.quality;
+        sys.control_frames = s.control_frames;
+    }
+
+    fn apply_grant(&mut self, g: &TrunkGrant) {
+        let sys = self.system(&g.identity);
+        if let Some(tg) = g.group {
+            let r = sys.talkgroup(tg, g.at_s);
+            r.last_seen = g.at_s;
+            r.encrypted |= g.encrypted;
+            if let Some(src) = g.source {
+                r.radios_seen.insert(src);
+                let radio = sys.radio(src, g.at_s);
+                radio.last_seen = g.at_s;
+                radio.encrypted |= g.encrypted;
+                radio.group = Some(tg);
+            }
+        }
+        if let Some(src) = g.source {
+            let r = sys.radio(src, g.at_s);
+            r.last_seen = g.at_s;
+            r.encrypted |= g.encrypted;
+        }
+        if let Some(tgt) = g.target {
+            let r = sys.radio(tgt, g.at_s);
+            r.last_seen = g.at_s;
+            r.encrypted |= g.encrypted;
+        }
+        if matches!(g.kind, GrantKind::PrivateVoice | GrantKind::PrivateData) && g.group.is_none() {
+            if let (Some(src), Some(tgt)) = (g.source, g.target) {
+                let r = sys.radio(src, g.at_s);
+                r.group = Some(tgt);
+            }
+        }
+    }
+
+    fn apply_alias(&mut self, a: &TrunkAlias) {
+        let sys = self.system(&a.identity);
+        if a.is_group {
+            sys.talkgroup(a.id, a.at_s).alias = a.name.clone();
+        } else {
+            sys.radio(a.id, a.at_s).alias = a.name.clone();
+        }
+    }
+
+    /// The system for an identity, created and de-duplicated by key.
+    fn system(&mut self, id: &TrunkIdentity) -> &mut SystemRecord {
+        let key = system_key(id);
+        let sys = self.systems.entry(key.clone()).or_insert_with(|| SystemRecord {
+            key: key.clone(),
+            protocol: id.protocol,
+            first_seen: 0.0,
+            name_width: 200.0,
+            ..SystemRecord::default()
+        });
+        update_identity(sys, id);
+        sys
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use declab_api::{GrantKind, TrunkChannel, TrunkProtocol};
+
+    fn identity() -> TrunkIdentity {
+        TrunkIdentity {
+            protocol: TrunkProtocol::P25,
+            nac: Some(0x293),
+            control_hz: 851_000_000.0,
+            ..TrunkIdentity::default()
+        }
+    }
+
+    #[test]
+    fn a_grant_creates_a_talkgroup_and_radio() {
+        let mut store = TrunkStore::default();
+        let id = identity();
+        let mut report = TrunkReport::default();
+        report.status = Some(declab_api::TrunkStatus {
+            identity: id.clone(),
+            locked: true,
+            control_hz: 851_000_000.0,
+            ..declab_api::TrunkStatus::default()
+        });
+        report.grants.push(TrunkGrant {
+            identity: id.clone(),
+            kind: GrantKind::GroupVoice,
+            group: Some(4001),
+            source: Some(1234),
+            target: None,
+            channel: TrunkChannel { hz: Some(852_000_000.0), raw: "1-10".into(), ..TrunkChannel::default() },
+            encrypted: false,
+            emergency: false,
+            priority: None,
+            call: None,
+            at_s: 1.0,
+        });
+        store.apply(&report);
+        let sys = store.systems.get(&SystemKey("p25-nac-293".into())).unwrap();
+        assert_eq!(sys.talkgroups.len(), 1);
+        assert_eq!(sys.radios.len(), 1);
+        assert!(sys.talkgroups[&4001].radios_seen.contains(&1234));
+        assert_eq!(sys.radios[&1234].group, Some(4001));
+        assert!(sys.locked);
+    }
+
+    #[test]
+    fn a_frequency_fallback_key_is_used_without_identity() {
+        // Before the NAC is known the key falls back to the control
+        // frequency, so the system still has a stable file name.
+        let mut store = TrunkStore::default();
+        let mut id = identity();
+        id.nac = None;
+        let mut report = TrunkReport::default();
+        report.grants.push(TrunkGrant {
+            identity: id,
+            kind: GrantKind::GroupVoice,
+            group: Some(9),
+            source: None,
+            target: None,
+            channel: TrunkChannel::default(),
+            encrypted: false,
+            emergency: false,
+            priority: None,
+            call: None,
+            at_s: 0.0,
+        });
+        store.apply(&report);
+        assert!(store.systems.contains_key(&SystemKey("p25-cc-851000".into())));
+    }
+
+    #[test]
+    fn protocols_stay_in_separate_systems() {
+        // P25 and TETRA on the same run must not cross-pollinate: each grant
+        // lands in its own protocol-keyed system.
+        let mut store = TrunkStore::default();
+        let p25 = TrunkIdentity {
+            protocol: TrunkProtocol::P25,
+            nac: Some(0x293),
+            control_hz: 851_000_000.0,
+            ..TrunkIdentity::default()
+        };
+        let tetra = TrunkIdentity {
+            protocol: TrunkProtocol::Tetra,
+            mcc: Some(234),
+            mnc: Some(1234),
+            color_code: Some(17),
+            control_hz: 412_958_000.0,
+            ..TrunkIdentity::default()
+        };
+        for (id, tg) in [(p25, 4001u32), (tetra, 9001u32)] {
+            let mut report = TrunkReport::default();
+            report.status = Some(TrunkStatus {
+                identity: id.clone(),
+                locked: true,
+                control_hz: id.control_hz,
+                ..TrunkStatus::default()
+            });
+            report.grants.push(TrunkGrant {
+                identity: id,
+                kind: GrantKind::GroupVoice,
+                group: Some(tg),
+                source: Some(77),
+                target: None,
+                channel: TrunkChannel::default(),
+                encrypted: false,
+                emergency: false,
+                priority: None,
+                call: None,
+                at_s: 0.0,
+            });
+            store.apply(&report);
+        }
+        let p25_key = SystemKey("p25-nac-293".into());
+        let tetra_key = SystemKey("tetra-234-1234".into());
+        assert_eq!(store.systems.len(), 2, "{:?}", store.systems.keys());
+        assert!(store.systems[&p25_key].talkgroups.contains_key(&4001));
+        assert!(!store.systems[&p25_key].talkgroups.contains_key(&9001));
+        assert!(store.systems[&tetra_key].talkgroups.contains_key(&9001));
+        assert_eq!(store.systems[&tetra_key].protocol, TrunkProtocol::Tetra);
+    }
+}

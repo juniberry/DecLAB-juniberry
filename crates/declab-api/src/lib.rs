@@ -370,6 +370,10 @@ pub struct Sink {
     /// Calls on other frequencies the host may open a VFO for (a trunked
     /// control channel's grants), repeated while the grant stands.
     pub follow: Vec<Follow>,
+    /// Trunking: control-channel status, grants, calls, aliases and sites.
+    /// `status` is sent only when it changes; the vectors are pushed each
+    /// block and drained by the host after it. This supersedes `follow`.
+    pub trunk: TrunkReport,
     /// 188-byte MPEG transport-stream packets (DVB-T/T2, DVB-S/S2 TS mode).
     pub ts: Vec<[u8; 188]>,
     /// IPv4/IPv6 datagrams (DVB-S2 GSE, DVB-RCS2 return, DMR packet data):
@@ -427,6 +431,7 @@ impl Sink {
     /// does not allocate.
     pub fn clear(&mut self) {
         self.follow.clear();
+        self.trunk.clear();
         self.ts.clear();
         self.ip.clear();
         self.packets.clear();
@@ -460,6 +465,186 @@ pub struct Follow {
     pub encrypted: bool,
 }
 
+/// Which trunking protocol a report comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TrunkProtocol {
+    P25,
+    DmrTier3,
+    Nxdn,
+    Tetra,
+    #[default]
+    Unknown,
+}
+
+impl TrunkProtocol {
+    pub fn label(self) -> &'static str {
+        match self {
+            TrunkProtocol::P25 => "P25",
+            TrunkProtocol::DmrTier3 => "DMR Tier III",
+            TrunkProtocol::Nxdn => "NXDN",
+            TrunkProtocol::Tetra => "TETRA",
+            TrunkProtocol::Unknown => "unknown",
+        }
+    }
+}
+
+/// The identity of a trunked system or site, as the decoder knows it. The
+/// stable `key` is filled by the store crate from the fields; a decoder only
+/// fills the protocol and the identity fields it can see.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TrunkIdentity {
+    pub protocol: TrunkProtocol,
+    /// Stable across runs once the identity fields are known; empty from a
+    /// decoder, filled by `declab-trunk`.
+    pub key: String,
+    pub system_name: String,
+    pub site_name: String,
+    pub wacn: Option<u32>,
+    pub system_id: Option<u16>,
+    pub rfss: Option<u8>,
+    pub site: Option<u8>,
+    pub nac: Option<u16>,
+    pub color_code: Option<u8>,
+    pub mcc: Option<u16>,
+    pub mnc: Option<u16>,
+    pub location_area: Option<u16>,
+    /// The control channel's downlink frequency, Hz (0.0 if unknown). This is
+    /// the fallback identity for systems that do not announce a network id.
+    pub control_hz: f64,
+}
+
+/// A control channel's lock status, sent whole when it changes.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TrunkStatus {
+    pub identity: TrunkIdentity,
+    pub locked: bool,
+    /// The control channel's downlink frequency, Hz (0.0 if unknown).
+    pub control_hz: f64,
+    /// Stream time the lock was acquired, seconds.
+    pub since_s: f64,
+    /// Signal quality as the mode measures it, 0.0..=1.0 when known.
+    pub quality: Option<f32>,
+    pub control_frames: u64,
+}
+
+/// What kind of call a grant is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GrantKind {
+    #[default]
+    Other,
+    GroupVoice,
+    PrivateVoice,
+    GroupData,
+    PrivateData,
+    Emergency,
+    Telephone,
+    Broadcast,
+}
+
+/// Where a grant's call is carried.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TrunkChannel {
+    /// Absolute downlink frequency when the decoder can compute it.
+    pub hz: Option<f64>,
+    /// The raw channel identifier ("band 1 ch 0x123", "LPCN 77 slot 1").
+    pub raw: String,
+    pub slot: Option<u8>,
+    /// The grant is on the control channel's own carrier (TETRA).
+    pub same_carrier: bool,
+}
+
+/// A trunked call grant, from a control channel.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrunkGrant {
+    pub identity: TrunkIdentity,
+    pub kind: GrantKind,
+    pub group: Option<u32>,
+    pub source: Option<u32>,
+    pub target: Option<u32>,
+    pub channel: TrunkChannel,
+    pub encrypted: bool,
+    pub emergency: bool,
+    pub priority: Option<u8>,
+    /// A call id when the protocol has one (TETRA, P25).
+    pub call: Option<u32>,
+    pub at_s: f64,
+}
+
+/// A call lifecycle event, from a traffic channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallEventKind {
+    Start,
+    Talker,
+    End,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrunkCallEvent {
+    pub identity: TrunkIdentity,
+    pub kind: CallEventKind,
+    pub call: Option<u32>,
+    pub group: Option<u32>,
+    pub unit: Option<u32>,
+    pub slot: Option<u8>,
+    pub encrypted: bool,
+    pub at_s: f64,
+    pub speech_s: f64,
+}
+
+/// An over-the-air name for a talkgroup or radio.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrunkAlias {
+    pub identity: TrunkIdentity,
+    pub is_group: bool,
+    pub id: u32,
+    pub name: String,
+    pub at_s: f64,
+}
+
+/// A site or neighbour announced by the network.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TrunkSite {
+    pub identity: TrunkIdentity,
+    pub name: String,
+    pub control_hz: Option<f64>,
+    pub voice_hz: Option<f64>,
+    pub detail: String,
+}
+
+/// Everything a decoder reports about trunking since the last block. The host
+/// drains it into a per-VFO queue; the vectors keep capacity across blocks.
+#[derive(Debug, Clone, Default)]
+pub struct TrunkReport {
+    pub status: Option<TrunkStatus>,
+    pub grants: Vec<TrunkGrant>,
+    pub calls: Vec<TrunkCallEvent>,
+    pub aliases: Vec<TrunkAlias>,
+    pub sites: Vec<TrunkSite>,
+}
+
+impl TrunkReport {
+    /// Ready for the next block, keeping capacity.
+    pub fn clear(&mut self) {
+        self.status = None;
+        self.grants.clear();
+        self.calls.clear();
+        self.aliases.clear();
+        self.sites.clear();
+    }
+}
+
+/// Commands the host sends to a trunking decoder (all carried through
+/// [`Command::Trunk`]).
+#[derive(Debug, Clone)]
+pub enum TrunkCommand {
+    /// A follower VFO was opened for this system/call: attribute its events.
+    Context { identity: TrunkIdentity, group: Option<u32>, unit: Option<u32> },
+    /// Prefer this call's audio/interests on the current carrier (TETRA).
+    FocusCall(Option<u32>),
+    /// Stop decoding/reporting this talkgroup on this VFO.
+    IgnoreTalkgroup(u32),
+}
+
 /// What the app asks of a running decoder.
 pub enum Command {
     /// Decode this service (DAB decodes only the selected subchannel; DVB
@@ -469,6 +654,8 @@ pub enum Command {
     Set { key: String, value: String },
     /// Anything a panel sends that is not a string pair.
     Custom(Box<dyn std::any::Any + Send>),
+    /// A trunking control command (follower context, TETRA call focus, ...).
+    Trunk(TrunkCommand),
 }
 
 /// A running decoder. It lives on a worker thread of its own.

@@ -1,0 +1,393 @@
+// made by CasualArclamp
+//! The trunk-tracking workspace page.
+//!
+//! Shown instead of the band when the user opens it from the top bar. It
+//! lists the systems the store knows and, for the selected one, the
+//! talkgroups and radios heard, each editable: a follow star (inherit,
+//! always, never), a priority, a lockout, and the system's follow rules.
+//! The store is mutated in place; the caller saves it when this returns
+//! `dirty`.
+
+use declab_trunk::{FollowChoice, FollowMode, SystemKey, SystemRecord, TrunkStore};
+use eframe::egui::{self, Color32, RichText, Ui};
+
+use crate::panels::{AMBER, GREEN};
+
+const GREY: Color32 = Color32::from_gray(154);
+const TEXT: Color32 = Color32::from_gray(230);
+
+/// The workspace's UI state: whether it is open and which system is selected.
+#[derive(Default)]
+pub struct TrunkPage {
+    pub open: bool,
+    pub selected: Option<SystemKey>,
+    /// Free-text filter over the talkgroup/radio tables.
+    pub search: String,
+}
+
+impl TrunkPage {
+    /// Draw the page. Returns `(close, dirty)`: whether the user asked to
+    /// close it, and whether any record or rule changed and needs saving.
+    pub fn show(&mut self, ui: &mut Ui, store: &mut TrunkStore) -> (bool, bool) {
+        let mut close = false;
+        let mut dirty = false;
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui.button("Close").clicked() {
+                close = true;
+            }
+            ui.label(RichText::new("Trunking").strong().size(18.0));
+            ui.label(RichText::new(format!("{} system(s)", store.systems.len())).color(GREY));
+        });
+        ui.separator();
+        if store.systems.is_empty() {
+            ui.add_space(12.0);
+            ui.label(RichText::new("no control channel locked yet").color(GREY));
+            ui.label(
+                RichText::new(
+                    "Tune a P25 (later DMR, NXDN, TETRA) control channel: the systems, \
+                     talkgroups and radios it reveals appear here. Star a talkgroup or \
+                     radio to follow it.",
+                )
+                .color(GREY)
+                .size(12.0),
+            );
+            return (close, false);
+        }
+        // The selected system, defaulting to the most recently seen.
+        if self.selected.as_ref().is_none_or(|k| !store.systems.contains_key(k)) {
+            self.selected = store
+                .systems
+                .iter()
+                .max_by(|a, b| a.1.last_seen.total_cmp(&b.1.last_seen))
+                .map(|(k, _)| k.clone());
+        }
+        let selected = self.selected.clone();
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(220.0, ui.available_height()),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    egui::ScrollArea::vertical().id_salt("trunk_systems").show(ui, |ui| {
+                        for (k, s) in &store.systems {
+                            let on = selected.as_ref() == Some(k);
+                            let label = if s.system_name.is_empty() {
+                                format!("{} · {}", s.protocol.label(), k)
+                            } else {
+                                s.system_name.clone()
+                            };
+                            let text = RichText::new(label).color(if s.locked { GREEN } else { GREY });
+                            if ui.selectable_label(on, text).clicked() {
+                                self.selected = Some(k.clone());
+                            }
+                        }
+                    });
+                },
+            );
+            ui.separator();
+            if let Some(sys) = selected.as_ref().and_then(|k| store.systems.get_mut(k)) {
+                let search = self.search.clone();
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), ui.available_height()),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        dirty |= system_header(ui, sys);
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("search").color(GREY).size(12.0));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.search)
+                                    .hint_text("name, TG or radio")
+                                    .desired_width(220.0),
+                            );
+                        });
+                        egui::ScrollArea::vertical().id_salt("trunk_table").show(ui, |ui| {
+                            dirty |= talkgroups(ui, sys, &search);
+                            ui.add_space(10.0);
+                            dirty |= radios(ui, sys, &search);
+                        });
+                    },
+                );
+            }
+        });
+        (close, dirty)
+    }
+}
+
+/// The follow star: cycles inherit → always → never.
+fn follow_button(ui: &mut Ui, choice: &mut FollowChoice) -> bool {
+    let (label, colour) = match choice {
+        FollowChoice::Inherit => ("☆", GREY),
+        FollowChoice::Always => ("★", AMBER),
+        FollowChoice::Never => ("⊘", GREY),
+    };
+    let tip = match choice {
+        FollowChoice::Inherit => "follow: inherit (click for always)",
+        FollowChoice::Always => "follow: always (click for never)",
+        FollowChoice::Never => "follow: never (click to inherit)",
+    };
+    let mut changed = false;
+    if ui
+        .button(RichText::new(label).color(colour))
+        .on_hover_text(tip)
+        .clicked()
+    {
+        *choice = match choice {
+            FollowChoice::Inherit => FollowChoice::Always,
+            FollowChoice::Always => FollowChoice::Never,
+            FollowChoice::Never => FollowChoice::Inherit,
+        };
+        changed = true;
+    }
+    changed
+}
+
+fn system_header(ui: &mut Ui, sys: &mut SystemRecord) -> bool {
+    let mut dirty = false;
+    let title = if sys.system_name.is_empty() { sys.protocol.label() } else { sys.system_name.as_str() };
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(title).color(AMBER).strong());
+        ui.label(RichText::new(format!("· {}", sys.key)).color(GREY).size(12.0));
+    });
+    let mut detail = String::new();
+    if let Some(w) = sys.wacn {
+        detail.push_str(&format!("WACN {w:05X}"));
+    }
+    if let Some(s) = sys.system_id {
+        detail.push_str(&format!(" · system {s:03X}"));
+    }
+    if let Some(r) = sys.rfss {
+        detail.push_str(&format!(" · RFSS {r}"));
+    }
+    if let Some(s) = sys.site {
+        detail.push_str(&format!(" · site {s}"));
+    }
+    if let Some(n) = sys.nac {
+        detail.push_str(&format!(" · NAC {n:03X}"));
+    }
+    if sys.control_hz != 0.0 {
+        detail.push_str(&format!(" · {:.4} MHz", sys.control_hz / 1e6));
+    }
+    ui.label(RichText::new(if detail.is_empty() { "no identity yet".into() } else { detail }).color(GREY).size(12.0));
+    let state = if sys.locked { "locked" } else { "not locked" };
+    ui.label(RichText::new(state).color(if sys.locked { GREEN } else { GREY }).size(12.0));
+    ui.separator();
+    // Follow rules for this system.
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("follow").color(GREY).size(12.0));
+        let before = sys.rules.mode;
+        egui::ComboBox::from_id_salt("trunk_mode")
+            .selected_text(mode_label(sys.rules.mode))
+            .show_ui(ui, |ui| {
+                for m in [FollowMode::Off, FollowMode::All, FollowMode::Selected] {
+                    ui.selectable_value(&mut sys.rules.mode, m, mode_label(m));
+                }
+            });
+        if sys.rules.mode != before {
+            dirty = true;
+        }
+        dirty |= ui.checkbox(&mut sys.rules.follow_private, "private calls").changed();
+        dirty |= ui.checkbox(&mut sys.rules.follow_encrypted, "encrypted").changed();
+        dirty |= ui.checkbox(&mut sys.rules.emergency_always, "emergency always").changed();
+        dirty |= ui.checkbox(&mut sys.rules.preempt, "preempt lower priority").changed();
+        ui.label(RichText::new("followers").color(GREY).size(12.0));
+        dirty |= ui
+            .add(egui::DragValue::new(&mut sys.rules.max_followers).range(1..=8).speed(0.1))
+            .changed();
+        ui.label(RichText::new("hang s").color(GREY).size(12.0));
+        dirty |= ui
+            .add(egui::DragValue::new(&mut sys.rules.hang_s).range(1.0..=30.0).speed(0.1))
+            .changed();
+    });
+    dirty
+}
+
+fn mode_label(m: FollowMode) -> &'static str {
+    match m {
+        FollowMode::Off => "off",
+        FollowMode::All => "all",
+        FollowMode::Selected => "selected",
+    }
+}
+
+/// The name cell: an inline editor whose hint is the OTA alias (or a fallback
+/// like "TG 4001") when the user has not named it. Returns whether it changed.
+fn name_cell(ui: &mut Ui, name: &mut String, alias: &str, fallback: &str, width: f32) -> bool {
+    let hint = if alias.is_empty() { fallback.to_string() } else { alias.to_string() };
+    let resp = ui.add(egui::TextEdit::singleline(name).hint_text(hint).desired_width(width));
+    let resp = if !alias.is_empty() && !name.is_empty() {
+        resp.on_hover_text(format!("OTA alias: {alias}"))
+    } else {
+        resp
+    };
+    resp.changed()
+}
+
+/// A sortable column header; clicking cycles the sort order.
+fn sort_head(ui: &mut Ui, label: &str, col: usize, by: &mut (usize, bool)) {
+    let mark = if by.0 == col { if by.1 { " ▲" } else { " ▼" } } else { "" };
+    let text = RichText::new(format!("{label}{mark}")).color(if by.0 == col { AMBER } else { GREY }).size(12.0);
+    if ui
+        .add(egui::Label::new(text).sense(egui::Sense::click()))
+        .on_hover_text("sort")
+        .clicked()
+    {
+        *by = if by.0 == col { (col, !by.1) } else { (col, false) };
+    }
+}
+
+/// The name column header: sortable, plus a drag handle to resize it.
+fn name_head(ui: &mut Ui, col: usize, by: &mut (usize, bool), width: &mut f32) -> bool {
+    let mut dirty = false;
+    ui.horizontal(|ui| {
+        sort_head(ui, "name", col, by);
+        let resp = ui
+            .add(egui::Label::new(RichText::new("⇔").color(GREY)).sense(egui::Sense::drag()))
+            .on_hover_text("drag to resize the name column");
+        if resp.dragged() {
+            *width = (*width + resp.drag_delta().x).clamp(90.0, 600.0);
+            dirty = true;
+        }
+    });
+    dirty
+}
+
+/// A plain (non-sortable) header cell.
+fn plain_head(ui: &mut Ui, label: &str) {
+    ui.label(RichText::new(label).color(GREY).size(12.0));
+}
+
+/// The name shown for sorting: user name, else OTA alias, else the fallback.
+fn shown(name: &str, alias: &str, fallback: &str) -> String {
+    if !name.is_empty() {
+        name.to_string()
+    } else if !alias.is_empty() {
+        alias.to_string()
+    } else {
+        fallback.to_string()
+    }
+}
+
+fn talkgroups(ui: &mut Ui, sys: &mut SystemRecord, search: &str) -> bool {
+    let mut dirty = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Talkgroups").color(AMBER));
+        ui.label(RichText::new(format!("{} heard", sys.talkgroups.len())).color(GREY).size(12.0));
+    });
+    if sys.talkgroups.is_empty() {
+        ui.label(RichText::new("none yet").color(GREY));
+        return false;
+    }
+    egui::Grid::new("trunk_talkgroups").striped(true).spacing(egui::vec2(12.0, 2.0)).show(ui, |ui| {
+        let sort_id = ui.id().with(("trunk_sort", "talkgroups"));
+        let mut by = ui.data(|d| d.get_temp::<(usize, bool)>(sort_id)).unwrap_or((5, false));
+        plain_head(ui, "");
+        sort_head(ui, "TG", 1, &mut by);
+        dirty |= name_head(ui, 2, &mut by, &mut sys.name_width);
+        sort_head(ui, "P", 3, &mut by);
+        sort_head(ui, "radios", 4, &mut by);
+        sort_head(ui, "last", 5, &mut by);
+        plain_head(ui, "");
+        plain_head(ui, "🔇");
+        ui.end_row();
+        let now = sys.last_seen;
+        let name_width = sys.name_width;
+        let needle = search.to_lowercase();
+        let mut rows: Vec<_> = sys
+            .talkgroups
+            .values_mut()
+            .filter(|r| {
+                needle.is_empty()
+                    || format!("TG {}", r.id).to_lowercase().contains(&needle)
+                    || r.name.to_lowercase().contains(&needle)
+                    || r.alias.to_lowercase().contains(&needle)
+            })
+            .collect();
+        rows.sort_by(|a, b| {
+            let (a, b) = (&**a, &**b);
+            let o = match by.0 {
+                1 => a.id.cmp(&b.id),
+                2 => shown(&a.name, &a.alias, &a.id.to_string()).cmp(&shown(&b.name, &b.alias, &b.id.to_string())),
+                3 => b.priority.cmp(&a.priority),
+                4 => b.radios_seen.len().cmp(&a.radios_seen.len()),
+                _ => b.last_seen.total_cmp(&a.last_seen),
+            };
+            if by.1 { o.reverse() } else { o }
+        });
+        for r in rows {
+            dirty |= follow_button(ui, &mut r.follow);
+            ui.label(RichText::new(format!("TG {}", r.id)).color(if r.encrypted { GREY } else { TEXT }));
+            dirty |= name_cell(ui, &mut r.name, &r.alias, &format!("TG {}", r.id), name_width);
+            dirty |= ui.add(egui::DragValue::new(&mut r.priority).range(0..=9).speed(0.1)).changed();
+            ui.label(r.radios_seen.len().to_string());
+            ui.label(crate::panels::clock((now - r.last_seen).max(0.0)));
+            ui.label(if r.encrypted { "🔒" } else { "" });
+            dirty |= ui.checkbox(&mut r.lockout, "").on_hover_text("lock out").changed();
+            ui.end_row();
+        }
+        ui.data_mut(|d| d.insert_temp(sort_id, by));
+    });
+    dirty
+}
+
+fn radios(ui: &mut Ui, sys: &mut SystemRecord, search: &str) -> bool {
+    let mut dirty = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Radios").color(AMBER));
+        ui.label(RichText::new(format!("{} heard", sys.radios.len())).color(GREY).size(12.0));
+    });
+    if sys.radios.is_empty() {
+        ui.label(RichText::new("none yet").color(GREY));
+        return false;
+    }
+    egui::Grid::new("trunk_radios").striped(true).spacing(egui::vec2(12.0, 2.0)).show(ui, |ui| {
+        let sort_id = ui.id().with(("trunk_sort", "radios"));
+        let mut by = ui.data(|d| d.get_temp::<(usize, bool)>(sort_id)).unwrap_or((5, false));
+        plain_head(ui, "");
+        sort_head(ui, "radio", 1, &mut by);
+        dirty |= name_head(ui, 2, &mut by, &mut sys.name_width);
+        sort_head(ui, "P", 3, &mut by);
+        sort_head(ui, "last TG", 4, &mut by);
+        sort_head(ui, "last", 5, &mut by);
+        plain_head(ui, "");
+        plain_head(ui, "🔇");
+        ui.end_row();
+        let now = sys.last_seen;
+        let name_width = sys.name_width;
+        let needle = search.to_lowercase();
+        let mut rows: Vec<_> = sys
+            .radios
+            .values_mut()
+            .filter(|r| {
+                needle.is_empty()
+                    || r.id.to_string().contains(&needle)
+                    || r.name.to_lowercase().contains(&needle)
+                    || r.alias.to_lowercase().contains(&needle)
+            })
+            .collect();
+        rows.sort_by(|a, b| {
+            let (a, b) = (&**a, &**b);
+            let o = match by.0 {
+                1 => a.id.cmp(&b.id),
+                2 => shown(&a.name, &a.alias, &a.id.to_string()).cmp(&shown(&b.name, &b.alias, &b.id.to_string())),
+                3 => b.priority.cmp(&a.priority),
+                4 => b.group.cmp(&a.group),
+                _ => b.last_seen.total_cmp(&a.last_seen),
+            };
+            if by.1 { o.reverse() } else { o }
+        });
+        for r in rows {
+            dirty |= follow_button(ui, &mut r.follow);
+            ui.label(RichText::new(r.id.to_string()).color(if r.encrypted { GREY } else { TEXT }));
+            dirty |= name_cell(ui, &mut r.name, &r.alias, &r.id.to_string(), name_width);
+            dirty |= ui.add(egui::DragValue::new(&mut r.priority).range(0..=9).speed(0.1)).changed();
+            ui.label(r.group.map_or(String::new(), |g| format!("TG {g}")));
+            ui.label(crate::panels::clock((now - r.last_seen).max(0.0)));
+            ui.label(if r.encrypted { "🔒" } else { "" });
+            dirty |= ui.checkbox(&mut r.lockout, "").on_hover_text("lock out").changed();
+            ui.end_row();
+        }
+        ui.data_mut(|d| d.insert_temp(sort_id, by));
+    });
+    dirty
+}

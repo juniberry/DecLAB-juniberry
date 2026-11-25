@@ -40,6 +40,7 @@ mod services;
 mod settings;
 #[cfg(test)]
 mod sim;
+mod trunk;
 mod ts_viewer;
 mod vfo;
 mod tv;
@@ -55,6 +56,24 @@ use declab_engine::{AutoRecord, DecoderView, Host, HostOptions, MAX_VFOS, Stats}
 
 /// How long a followed call's VFO stays after its grant and its voice stop.
 const FOLLOW_HANG: Duration = Duration::from_secs(4);
+
+/// A grant a control channel is currently standing by, for the follow
+/// controller. Grants repeat while the call stands, so each refresh moves
+/// `wanted` forward; the controller closes a follower once its grant is this
+/// long un-refreshed.
+#[derive(Clone)]
+struct ActiveCall {
+    system: declab_trunk::SystemKey,
+    kind: declab_api::GrantKind,
+    group: Option<u32>,
+    source: Option<u32>,
+    hz: f64,
+    encrypted: bool,
+    emergency: bool,
+    /// The decoder index of the control channel that granted it.
+    dec: usize,
+    wanted: Instant,
+}
 use declab_io::{IqFileReader, IqSource, format_from_path, name_hint};
 use eframe::egui::{self, Color32, RichText};
 use more_radios::{Extra, MoreControl, MoreRadios};
@@ -432,8 +451,6 @@ struct App {
     /// values are the fields below (`dec`, `chan_hz`, `bandwidth_hz`, `scope`,
     /// `selected_service`, `view`). See `vfo.rs`.
     slots: Vec<vfo::Slot>,
-    /// Open a VFO for each call a control channel grants.
-    follow_calls: bool,
     /// The latest follow events, for the rail.
     follow_notes: std::collections::VecDeque<String>,
     cur: usize,
@@ -449,6 +466,17 @@ struct App {
     tv: tv::Tv,
     /// Digital voice's tabs over the right-hand box: heard, hex, LRRP, IP.
     data_tabs: data_tabs::DataTabs,
+    /// Trunk-tracking store, fed from every VFO's reports.
+    trunk: declab_trunk::TrunkStore,
+    /// The trunk workspace page's state.
+    trunk_page: trunk::TrunkPage,
+    /// The store changed since it was last written.
+    trunk_dirty: bool,
+    /// When the next debounced save is due.
+    trunk_save_due: Option<Instant>,
+    /// Grants the control channels are currently standing by, for the follow
+    /// controller (pruned as their hang time passes).
+    trunk_active: Vec<ActiveCall>,
     /// ISM devices' tabs over the right-hand box.
     ism_tabs: ism_tabs::IsmTabs,
     /// The settings window's page: None for General, else a decoder.
@@ -629,7 +657,6 @@ impl App {
             slots: Vec::new(),
             cur: 0,
             rail_open: prefs::get(&p, "vfo_rail") != Some("0") && !opts.rail_closed,
-            follow_calls: prefs::get(&p, "follow_calls") != Some("0"),
             follow_notes: std::collections::VecDeque::new(),
             dec,
             panels: declab_decoders::ALL
@@ -660,6 +687,11 @@ impl App {
                 t
             },
             data_tabs: data_tabs::DataTabs::opening_on(opts.tab),
+            trunk: declab_trunk::TrunkStore::default(),
+            trunk_page: trunk::TrunkPage::default(),
+            trunk_dirty: false,
+            trunk_save_due: None,
+            trunk_active: Vec::new(),
             ism_tabs: ism_tabs::IsmTabs::opening_on(opts.ism_tab),
             settings_page: None,
             // (`--settings` opens on the running decoder's page: set in `new`.)
@@ -721,6 +753,7 @@ impl App {
         if app.settings_open {
             app.settings_page = Some(app.dec);
         }
+        app.load_trunk();
         // A file or radio named on the command line starts at once.
         if app.opts.file.is_some() || app.opts.radio.is_some() {
             app.start();
@@ -838,13 +871,42 @@ impl App {
         }
     }
 
-    /// Calls the control channels granted: a VFO opened for each new one
-    /// (the oldest follower closed to make room), kept while the grant
-    /// repeats or the call is heard, closed [`FOLLOW_HANG`] after.
-    fn follow_calls(&mut self) {
-        let Some(h) = &self.host else { return };
-        let reqs = h.take_follows();
+    /// Fold one grant into the active-call list: refresh an entry within 2 kHz
+    /// of the same channel, else add one.
+    fn note_grant(active: &mut Vec<ActiveCall>, g: &declab_api::TrunkGrant, dec: usize) {
+        let Some(hz) = g.channel.hz else { return };
+        let system = declab_trunk::key::system_key(&g.identity);
         let now = Instant::now();
+        if let Some(c) = active.iter_mut().find(|c| (c.hz - hz).abs() < 2_000.0) {
+            c.wanted = now;
+            c.kind = g.kind;
+            c.group = g.group;
+            c.source = g.source;
+            c.encrypted = g.encrypted;
+            c.emergency = g.emergency;
+            c.dec = dec;
+            c.system = system;
+            return;
+        }
+        active.push(ActiveCall {
+            system,
+            kind: g.kind,
+            group: g.group,
+            source: g.source,
+            hz,
+            encrypted: g.encrypted,
+            emergency: g.emergency,
+            dec,
+            wanted: now,
+        });
+    }
+
+    /// Open and close follower VFOs from the active grants, honouring each
+    /// system's follow rules. This replaces the old follow-everything policy.
+    fn trunk_follow(&mut self) {
+        let Some(h) = &self.host else { return };
+        let now = Instant::now();
+        // A follower that is locked is busy (its call is still on the air).
         for s in &mut self.slots {
             if let (Some(f), Some(v)) = (&mut s.follow, s.vid)
                 && h.vfo_lock(v) == Some(declab_api::Lock::Locked)
@@ -852,72 +914,106 @@ impl App {
                 f.busy = now;
             }
         }
-        if !self.follow_calls {
-            // Switched off: the followers go once their calls are over.
-            for s in &mut self.slots {
-                if let Some(f) = &mut s.follow {
-                    f.wanted = f.wanted.min(now - FOLLOW_HANG);
+        // Forget grants that have stood down.
+        self.trunk_active
+            .retain(|c| now.duration_since(c.wanted) < FOLLOW_HANG + Duration::from_secs(2));
+        let calls: Vec<ActiveCall> = self.trunk_active.clone();
+        for call in calls {
+            // Decide from the store's rules, borrowing only to read them.
+            let decided = {
+                let sys = self.trunk.systems.get(&call.system);
+                let tg = call.group.and_then(|g| sys.and_then(|s| s.talkgroups.get(&g)));
+                let radio = call.source.and_then(|r| sys.and_then(|s| s.radios.get(&r)));
+                let rules = sys.map_or_else(declab_trunk::FollowRules::default, |s| s.rules.clone());
+                match declab_trunk::rules::follow_priority(
+                    &rules,
+                    tg,
+                    radio,
+                    call.kind,
+                    call.group,
+                    call.encrypted,
+                    call.emergency,
+                ) {
+                    Some(p) => {
+                        let label = if let Some(g) = call.group {
+                            format!("TG {g}")
+                        } else if let Some(s) = call.source {
+                            s.to_string()
+                        } else {
+                            "call".into()
+                        };
+                        Some((p, label))
+                    }
+                    None => None,
                 }
-            }
-        }
-        // Rust note: the switch is copied out first; a closure reading
-        // `self` would hold it borrowed for the whole loop.
-        let on = self.follow_calls;
-        for (from, req) in reqs.into_iter().filter(|_| on) {
-            let near = |s: &vfo::Slot| (s.chan_hz - req.hz).abs() < 2_000.0;
+            };
+            let Some((priority, label)) = decided else { continue };
+            // Refresh a VFO already on the channel.
+            let near = |s: &vfo::Slot| (s.chan_hz - call.hz).abs() < 2_000.0;
             if let Some(s) = self.slots.iter_mut().find(|s| near(s)) {
                 if let Some(f) = &mut s.follow {
                     f.wanted = now;
-                    f.encrypted = req.encrypted;
-                    f.label = req.label;
+                    f.encrypted = call.encrypted;
+                    f.label = label;
+                    f.priority = priority;
+                    f.system = Some(call.system.clone());
+                    f.group = call.group;
+                    f.unit = call.source;
                 }
                 continue;
             }
-            let mhz = req.hz / 1e6;
-            if (req.hz - self.center_hz).abs() > 0.45 * self.rate() {
-                let note = format!("{} on {mhz:.5} MHz: outside the radio's span", req.label);
+            let mhz = call.hz / 1e6;
+            if (call.hz - self.center_hz).abs() > 0.45 * self.rate() {
+                let note = format!("{label} on {mhz:.5} MHz: outside the radio's span");
                 if self.follow_notes.back() != Some(&note) {
                     self.follow_note(note);
                 }
                 continue;
             }
-            let Some(dec) = self.slots.iter().find(|s| s.vid == Some(from)).map(|s| s.dec) else { continue };
-            if self.slots.len() >= MAX_VFOS {
-                let oldest = (0..self.slots.len())
-                    .filter(|&i| self.slots[i].follow.is_some())
-                    .min_by_key(|&i| self.slots[i].follow.as_ref().map(|f| f.opened));
-                match oldest {
+            let sys = self.trunk.systems.get(&call.system);
+            let max = sys.map_or(4, |s| s.rules.max_followers).clamp(1, MAX_VFOS);
+            let preempt = sys.map_or(true, |s| s.rules.preempt);
+            if self.slots.len() >= max {
+                let followers: Vec<declab_trunk::Follower> = self
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, s)| s.follow.as_ref().map(|f| declab_trunk::Follower { slot: i, priority: f.priority }))
+                    .collect();
+                match declab_trunk::choose_victim(&followers, preempt, priority) {
                     Some(i) => {
                         let gone = self.slots[i].follow.as_ref().map(|f| f.label.clone()).unwrap_or_default();
                         self.remove_slot(i);
-                        self.follow_note(format!("closed {gone} to make room"));
+                        self.follow_note(format!("closed {gone} for a higher-priority call"));
                     }
                     None => {
-                        self.follow_note(format!("{} on {mhz:.5} MHz: no VFO free", req.label));
+                        self.follow_note(format!("{label} on {mhz:.5} MHz: no follower free"));
                         continue;
                     }
                 }
             }
-            let i = self.push_slot(dec, req.hz, false);
+            let i = self.push_slot(call.dec, call.hz, false);
             if let (Some(h), Some(v)) = (&self.host, self.slots[i].vid) {
                 h.set_vfo_follower(v, true);
             }
-            let lock = if req.encrypted { " (encrypted)" } else { "" };
-            self.follow_note(format!("{}{lock} on {mhz:.5} MHz", req.label));
+            let lock = if call.encrypted { " (encrypted)" } else { "" };
+            self.follow_note(format!("{label}{lock} on {mhz:.5} MHz"));
             self.slots[i].follow = Some(vfo::Following {
-                label: req.label,
-                encrypted: req.encrypted,
-                opened: now,
+                label,
+                encrypted: call.encrypted,
+                system: Some(call.system),
+                group: call.group,
+                unit: call.source,
+                priority,
                 wanted: now,
                 busy: now,
             });
         }
         // Calls over: closed from the end so the indices hold.
         for i in (0..self.slots.len()).rev() {
-            let done = self.slots[i]
-                .follow
-                .as_ref()
-                .is_some_and(|f| now.duration_since(f.wanted.max(f.busy)) > FOLLOW_HANG);
+            let done = self.slots[i].follow.as_ref().is_some_and(|f| {
+                declab_trunk::stale(now.duration_since(f.wanted), now.duration_since(f.busy), FOLLOW_HANG)
+            });
             if done {
                 let label = self.slots[i].follow.as_ref().map(|f| f.label.clone()).unwrap_or_default();
                 self.remove_slot(i);
@@ -1343,6 +1439,10 @@ impl App {
                     if s.muted {
                         host.set_vfo_gain(v, 0.0);
                     }
+                    // A follower VFO keeps its role across a restart.
+                    if s.follow.is_some() {
+                        host.set_vfo_follower(v, true);
+                    }
                     if let Some(Some(p)) = self.panels.get(s.dec) {
                         for c in p.settings() {
                             host.vfo_command(v, c);
@@ -1370,6 +1470,8 @@ impl App {
         for s in &mut self.slots {
             s.vid = None;
         }
+        // No grants carry over a stop: a new source starts clean.
+        self.trunk_active.clear();
         self.control = Control::None;
         self.source_rate = 0.0;
     }
@@ -1397,6 +1499,14 @@ impl App {
                 s.vid = vid;
                 if let (true, Some(v)) = (s.muted, vid) {
                     h.set_vfo_gain(v, 0.0);
+                }
+                // Changing the decoder takes the VFO back from the follow
+                // controller; it is the user's again.
+                if s.follow.is_some() {
+                    if let Some(v) = vid {
+                        h.set_vfo_follower(v, false);
+                    }
+                    s.follow = None;
                 }
             }
         }
@@ -1882,6 +1992,39 @@ impl App {
         }
     }
 
+    /// Load every system record from the trunk directory at startup.
+    fn load_trunk(&mut self) {
+        let Some(dir) = declab_trunk::persist::dir() else { return };
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for e in entries.flatten() {
+            let path = e.path();
+            if path.extension().is_none_or(|x| x != "kv") {
+                continue;
+            }
+            let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned());
+            // Rebuild the key from the file stem: the persist module maps any
+            // unsafe character to `_`, so try each known key form.
+            if let Some(stem) = stem {
+                let key = declab_trunk::SystemKey(stem);
+                if let Some(sys) = declab_trunk::persist::load(&key) {
+                    self.trunk.systems.insert(sys.key.clone(), sys);
+                }
+            }
+        }
+    }
+
+    /// Write the changed systems' records, best effort.
+    fn save_trunk(&mut self) {
+        if !self.trunk_dirty {
+            return;
+        }
+        self.trunk_dirty = false;
+        self.trunk_save_due = None;
+        for sys in self.trunk.systems.values() {
+            let _ = declab_trunk::persist::save(sys);
+        }
+    }
+
     fn save_prefs(&self) {
         if !self.saving {
             return;
@@ -1900,7 +2043,6 @@ impl App {
             ("chan", format!("{:.0}", self.chan_hz)),
             ("zoom", format!("{:.3}", self.zoom)),
             ("vfo_rail", if self.rail_open { "1" } else { "0" }.into()),
-            ("follow_calls", if self.follow_calls { "1" } else { "0" }.into()),
             ("volume", format!("{:.2}", self.volume)),
             ("decimation", self.decimation.to_string()),
             ("auto_rec", if self.auto_rec_on { "1" } else { "0" }.into()),
@@ -2012,6 +2154,20 @@ impl App {
         }
         self.stats = h.stats();
         self.view = h.view();
+        // Trunk reports from every VFO: fold them into the store and flag a
+        // debounced save.
+        for (vid, report) in h.take_all_trunk() {
+            if !self.trunk.apply(&report).is_empty() {
+                self.trunk_dirty = true;
+                self.trunk_save_due.get_or_insert_with(|| Instant::now() + Duration::from_secs(2));
+            }
+            let dec = self.slots.iter().find(|s| s.vid == Some(vid)).map(|s| s.dec);
+            for g in &report.grants {
+                if let Some(dec) = dec {
+                    Self::note_grant(&mut self.trunk_active, g, dec);
+                }
+            }
+        }
         // The other VFOs: a look every 15 frames for the rail. What their
         // panels and waterfalls sent is dropped: those belong to the selected
         // one, and the host keeps only a few seconds anyway.
@@ -2315,6 +2471,10 @@ impl App {
                     }
                     ui.label(RichText::new("or middle-click the band").size(12.0).color(Color32::GRAY));
                     ui.add_space(12.0);
+                    let trunk_count = self.trunk.systems.len();
+                    if ui.button(format!("Trunk {trunk_count}")).clicked() {
+                        self.trunk_page.open = !self.trunk_page.open;
+                    }
                     if ui.button("Settings").clicked() {
                         self.settings_open = !self.settings_open;
                         self.settings_page = self.settings_page.or(Some(self.dec));
@@ -2463,6 +2623,11 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// A final, best-effort write of any changed trunk records on shutdown.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_trunk();
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.frames += 1;
@@ -2472,7 +2637,10 @@ impl eframe::App for App {
             mark = Instant::now();
         };
         self.poll();
-        self.follow_calls();
+        self.trunk_follow();
+        if self.trunk_dirty && self.trunk_save_due.is_some_and(|t| Instant::now() >= t) {
+            self.save_trunk();
+        }
         self.step_optimiser();
         lap(0, &mut self.frame_cost);
         self.cpu.poll();
@@ -2529,7 +2697,6 @@ impl eframe::App for App {
             self.cur,
             &mut self.rail_open,
             MAX_VFOS,
-            &mut self.follow_calls,
             &self.follow_notes,
         );
         if rail_was != self.rail_open {
@@ -2537,7 +2704,6 @@ impl eframe::App for App {
         }
         for a in acts {
             match a {
-                vfo::Act::FollowChanged => self.save_prefs(),
                 vfo::Act::Select(i) => self.select_slot(i),
                 vfo::Act::ToggleMute(i) => self.toggle_mute(i),
                 vfo::Act::Remove(i) => self.remove_slot(i),
@@ -2806,6 +2972,75 @@ impl eframe::App for App {
             }
             if ch.volume {
                 self.save_prefs();
+            }
+        }
+
+        // The trunk-tracking workspace, its own native window so it can move
+        // independently of the main window.
+        if self.trunk_page.open {
+            let mut close = false;
+            let mut dirty = false;
+            let mut close_requested = false;
+            ctx.show_viewport_immediate(
+                egui::ViewportId::from_hash_of("trunk"),
+                egui::ViewportBuilder::default()
+                    .with_title("DecLAB · Trunking")
+                    .with_inner_size([780.0, 520.0])
+                    .with_min_inner_size([360.0, 300.0])
+                    .with_resizable(true),
+                |ui, _class| {
+                    close_requested = ui.ctx().input(|i| i.viewport().close_requested());
+                    let r = self.trunk_page.show(ui, &mut self.trunk);
+                    close = r.0;
+                    dirty = r.1;
+                },
+            );
+            self.trunk_page.open = !close && !close_requested;
+            if dirty {
+                self.trunk_dirty = true;
+                self.trunk_save_due.get_or_insert_with(|| Instant::now() + Duration::from_secs(2));
+            }
+        }
+
+        // Announce a newly discovered system, once (not in a screenshot run).
+        if self.saving
+            && let Some(key) = self.trunk.systems.iter().find(|(_, s)| !s.announced).map(|(k, _)| k.clone())
+        {
+            let name = self
+                .trunk
+                .systems
+                .get(&key)
+                .map(|s| s.system_name.clone())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| key.to_string());
+            let mut open_trunk = false;
+            let mut dismiss = false;
+            egui::Window::new("New trunking system")
+                .id(egui::Id::new("new_trunk_system_banner"))
+                .collapsible(false)
+                .resizable(false)
+                .show(&ctx, |ui| {
+                    ui.label(RichText::new("Control channel locked").strong());
+                    ui.label(RichText::new(name.clone()).color(Color32::WHITE));
+                    ui.horizontal(|ui| {
+                        if ui.button("Open trunk").clicked() {
+                            open_trunk = true;
+                        }
+                        if ui.button("Dismiss").clicked() {
+                            dismiss = true;
+                        }
+                    });
+                });
+            if open_trunk || dismiss {
+                if let Some(s) = self.trunk.systems.get_mut(&key) {
+                    s.announced = true;
+                }
+                self.trunk_dirty = true;
+                self.trunk_save_due.get_or_insert_with(|| Instant::now() + Duration::from_secs(1));
+            }
+            if open_trunk {
+                self.trunk_page.open = true;
+                self.trunk_page.selected = Some(key);
             }
         }
 

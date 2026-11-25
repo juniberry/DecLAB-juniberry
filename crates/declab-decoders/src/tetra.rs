@@ -14,8 +14,8 @@ use std::collections::VecDeque;
 use crate::heard::HeardList;
 
 use declab_api::{
-    Audio, Block, Card, Decoder, DecoderFactory, DecoderInfo, Family, Gauge, InputSpec, Iq, Lock,
-    NearbyCell, Sink,
+    Audio, Block, Card, Decoder, DecoderFactory, DecoderInfo, Family, Gauge, GrantKind, InputSpec,
+    Iq, Lock, NearbyCell, Sink, TrunkChannel, TrunkGrant, TrunkIdentity, TrunkProtocol, TrunkStatus,
 };
 use declab_pmr::tetra::mac::{self, Address, ChanAlloc, Neighbour, Signal, Sync, SysInfo};
 use declab_pmr::tetra::receiver::RATE;
@@ -103,6 +103,10 @@ struct Tetra {
     calls: Vec<Call>,
     /// Neighbour cells from D-NWRK-BROADCAST, by cell identifier.
     neighbours: Vec<Neighbour>,
+    /// The channel's RF frequency (the block's 0 Hz), Hz.
+    control_hz: f64,
+    /// The last trunk status sent, to avoid repeating it.
+    last_status: Option<TrunkStatus>,
     /// The timeslot whose speech is being played, and when it last spoke.
     playing: Option<(u8, f64)>,
     codec: Acelp,
@@ -133,6 +137,8 @@ impl Tetra {
             sysinfo: None,
             calls: Vec::new(),
             neighbours: Vec::new(),
+            control_hz: 0.0,
+            last_status: None,
             playing: None,
             codec: Acelp::new(),
             recent: VecDeque::new(),
@@ -152,6 +158,19 @@ impl Tetra {
         out.log(value.clone());
         self.recent.push_front(("TETRA".into(), value));
         self.recent.truncate(RECENT);
+    }
+
+    /// The cell identity as it stands, for the trunk store.
+    fn identity(&self) -> TrunkIdentity {
+        TrunkIdentity {
+            protocol: TrunkProtocol::Tetra,
+            mcc: self.sync.as_ref().map(|s| s.mcc),
+            mnc: self.sync.as_ref().map(|s| s.mnc),
+            color_code: self.sync.as_ref().map(|s| s.colour),
+            location_area: self.sysinfo.as_ref().map(|si| si.la),
+            control_hz: self.control_hz,
+            ..TrunkIdentity::default()
+        }
     }
 
     /// A call's speech to the heard list: its group, from whoever has the
@@ -317,6 +336,27 @@ impl Tetra {
                     start_s: now,
                     last_s: now,
                     slots: 0,
+                });
+                // A TETRA grant is a call on this carrier's timeslots, not a
+                // new frequency; the follow controller handles it in place.
+                let private = (service >> 2 & 3) == 0;
+                out.trunk.grants.push(TrunkGrant {
+                    identity: self.identity(),
+                    kind: if private { GrantKind::PrivateVoice } else { GrantKind::GroupVoice },
+                    group: if private { None } else { to },
+                    source: calling,
+                    target: if private { to } else { None },
+                    channel: TrunkChannel {
+                        hz: None,
+                        raw: timeslot.map_or(String::new(), |t| format!("TS{}", t + 1)),
+                        slot: timeslot,
+                        same_carrier: true,
+                    },
+                    encrypted,
+                    emergency: false,
+                    priority: None,
+                    call: Some(u32::from(call)),
+                    at_s: now,
                 });
             }
             Signal::TxGranted {
@@ -523,6 +563,20 @@ impl Tetra {
             (true, false) => Lock::Locked,
             (true, true) => Lock::Synced,
         };
+        // The cell's trunk status: a TETRA carrier is always its control
+        // channel, so locked means "cell acquired".
+        let status = TrunkStatus {
+            identity: self.identity(),
+            locked: st.locked,
+            control_hz: self.control_hz,
+            since_s: self.now_s,
+            quality: None,
+            control_frames: st.blocks_ok,
+        };
+        if self.last_status.as_ref() != Some(&status) {
+            self.last_status = Some(status.clone());
+            out.trunk.status = Some(status);
+        }
         // The symbols after the phase track and π/4 removal, scaled to their
         // RMS: four QPSK points.
         self.points.extend(self.rx.take_tap());
@@ -660,6 +714,7 @@ impl Decoder for Tetra {
     fn process(&mut self, block: &Block<'_>, out: &mut Sink) {
         self.rx.process(block.iq, &mut self.events);
         self.now_s = (block.first_sample + block.iq.len() as u64) as f64 / block.tuning.sample_rate;
+        self.control_hz = block.tuning.center_hz;
         self.take_events(out);
         self.since_report += block.iq.len();
         if self.since_report as f64 >= block.tuning.sample_rate / 10.0 {
@@ -677,6 +732,7 @@ impl Decoder for Tetra {
         self.sysinfo = None;
         self.playing = None;
         self.points.clear();
+        self.last_status = None;
     }
 }
 
@@ -699,6 +755,7 @@ mod tests {
             generation: 0,
         };
         let (mut log, mut sound) = (Vec::new(), 0usize);
+        let (mut trunk_grants, mut trunk_status) = (Vec::new(), None);
         for (n, chunk) in iq.chunks(7_200).enumerate() {
             let block = Block {
                 iq: chunk,
@@ -710,8 +767,28 @@ mod tests {
             let mut sink = Sink::default();
             d.process(&block, &mut sink);
             log.append(&mut sink.log);
+            trunk_grants.append(&mut sink.trunk.grants);
+            if sink.trunk.status.is_some() {
+                trunk_status = sink.trunk.status;
+            }
             sound += sink.audio.iter().map(|a| a.samples.len()).sum::<usize>();
         }
+        // The trunk status names the cell, not a phantom protocol.
+        let st = trunk_status.expect("a TETRA cell emits trunk status");
+        assert_eq!(st.identity.protocol, TrunkProtocol::Tetra);
+        assert_eq!(st.identity.mcc, Some(234));
+        assert_eq!(st.identity.mnc, Some(1234));
+        assert_eq!(st.identity.color_code, Some(17));
+        // The call set-up is a same-carrier grant carrying group and source.
+        assert!(
+            trunk_grants.iter().any(|g| {
+                g.group == Some(9001)
+                    && g.source == Some(4_000_123)
+                    && g.channel.same_carrier
+                    && g.kind == GrantKind::GroupVoice
+            }),
+            "{trunk_grants:?}"
+        );
         // Every traffic slot plays 60 ms at 48 kHz.
         assert_eq!(sound, traffic as usize * 2_880, "{log:#?}");
         let has = |s: &str| log.iter().any(|l| l == s);

@@ -32,6 +32,7 @@ declab-api = { path = "../../crates/declab-api" }
 declab-decoders = { path = "../../crates/declab-decoders" }
 declab-engine = { path = "../../crates/declab-engine" }
 declab-io = { path = "../../crates/declab-io" }
+declab-trunk = { path = "../../crates/declab-trunk" }
 # DVB: the TS tables and guide, the player (ffmpeg at run time) and its
 # sound, the Red Button's MHEG-5 engine; DecDVB-T's, copied in.
 decdvbt-core = { path = "../../crates/decdvbt-core" }

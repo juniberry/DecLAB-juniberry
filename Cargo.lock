@@ -769,6 +769,7 @@ dependencies = [
  "declab-decoders",
  "declab-engine",
  "declab-io",
+ "declab-trunk",
  "eframe",
  "image",
  "rfd",
@@ -827,6 +828,14 @@ version = "0.5.0"
 dependencies = [
  "num-complex",
  "tetra-acelp",
+]
+
+[[package]]
+name = "declab-trunk"
+version = "0.5.0"
+dependencies = [
+ "declab-api",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

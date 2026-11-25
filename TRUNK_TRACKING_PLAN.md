@@ -54,27 +54,30 @@ Decisions confirmed by the user:
   (SysCode net/site + colour code) emit. LPCN→Hz (`Chan_Freq`) and following
   remain.
 - **M2 (full UX)** — partial. Inline name editing (with OTA-alias hint), a
-  free-text search over talkgroups/radios, a user-resizable name column
-  (drag the ⇔ handle, width persisted per system as `ui.name_width`), and
-  sortable column headers (click to sort by id, name, priority, radios/TG,
-  last) are done. Tags, notes, History/Signalling tabs and CSV import/export
-  remain.
+  free-text search over talkgroups/radios (now also tags and notes), a
+  user-resizable name column (drag the ⇔ handle, width persisted per system
+  as `ui.name_width`), sortable column headers (click to sort by id, name,
+  priority, radios/TG, last), inline comma-separated tags and notes editing,
+  a tabbed workspace (Talkgroups / Radios / History), a session call log
+  (History tab), and per-system CSV import/export (RFC 4180) are done. The
+  Signalling tab (raw control-channel message log) remains.
 - **Controller extraction** — done. `declab-trunk/src/controller.rs`:
   `choose_victim` (priority preemption) and `stale` (hang), used by the GUI,
   with tests.
-- **Tests** — `declab-trunk` (13): store ingest, key, rules, persistence,
-  controller, multi-protocol isolation. `declab-decoders` (37): P25 grant,
-  TETRA status/grant, DMR grant, voice-adapter merge. `declab-engine` (3): trunk
-  queue end-to-end. `declab-gui` (46).
+- **Tests** — `declab-trunk` (17): store ingest, key, rules, persistence,
+  controller, multi-protocol isolation, history dedup, CSV round-trip.
+  `declab-decoders` (37): P25 grant, TETRA status/grant, DMR grant,
+  voice-adapter merge. `declab-engine` (3): trunk queue end-to-end.
+  `declab-gui` (46).
 - **Lifecycle/UI** — banner on new-system discovery (remembered via
   `announced`, suppressed in screenshots); `stop()` clears the follow
   controller's active grants; `on_exit` saves trunk records; the trunk
   workspace is a separate native viewport (`show_viewport_immediate`), so it
   moves independently of the main window instead of floating inside it.
 
-Remaining: M2 remainder (tags, notes, sortable headers, History/Signalling
-tabs, CSV), M2.5 P25 phase 2 LCCH, M3 DMR band plan + follow, M4 NXDN CAC,
-M5 TETRA `FocusCall`, M6 polish (recording completion, OTA aliases, CLI).
+Remaining: M2 Signalling tab (raw control-channel log), M2.5 P25 phase 2
+LCCH, M3 DMR band plan + follow, M4 NXDN CAC, M5 TETRA `FocusCall`,
+M6 polish (recording completion, OTA aliases, CLI).
 
 ## 1. Goal
 

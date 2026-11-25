@@ -13,12 +13,19 @@ use std::collections::{BTreeMap, BTreeSet};
 use declab_api::{GrantKind, TrunkAlias, TrunkGrant, TrunkIdentity, TrunkReport, TrunkStatus};
 
 use crate::key::system_key;
-use crate::model::{SystemKey, SystemRecord};
+use crate::model::{CallEntry, SystemKey, SystemRecord};
+
+/// Grants kept in the session call log.
+const HISTORY_MAX: usize = 2000;
 
 /// The running store: one [`SystemRecord`] per system key.
 #[derive(Default)]
 pub struct TrunkStore {
     pub systems: BTreeMap<SystemKey, SystemRecord>,
+    /// The session's call log, oldest first.
+    pub history: Vec<CallEntry>,
+    /// The last grant folded in, to skip the control channel's steady repeats.
+    last_call: Option<(SystemKey, Option<u32>, Option<u32>, String, f64)>,
 }
 
 /// Copy the identity fields into a system record, preferring the first value
@@ -56,6 +63,7 @@ impl TrunkStore {
         }
         for g in &report.grants {
             self.apply_grant(g);
+            self.note_call(g);
             touched.insert(system_key(&g.identity));
         }
         for a in &report.aliases {
@@ -103,6 +111,34 @@ impl TrunkStore {
                 let r = sys.radio(src, g.at_s);
                 r.group = Some(tgt);
             }
+        }
+    }
+
+    /// Fold a grant into the session call log, skipping the control channel's
+    /// steady repeats (the same call within a second).
+    fn note_call(&mut self, g: &TrunkGrant) {
+        let key = system_key(&g.identity);
+        let dup = self.last_call.as_ref().is_some_and(|(k, grp, src, raw, at)| {
+            *k == key && *grp == g.group && *src == g.source && *raw == g.channel.raw && g.at_s - *at < 1.0
+        });
+        if dup {
+            return;
+        }
+        self.history.push(CallEntry {
+            at_s: g.at_s,
+            system: key.clone(),
+            kind: g.kind,
+            group: g.group,
+            source: g.source,
+            target: g.target,
+            raw: g.channel.raw.clone(),
+            hz: g.channel.hz,
+            encrypted: g.encrypted,
+            emergency: g.emergency,
+        });
+        self.last_call = Some((key, g.group, g.source, g.channel.raw.clone(), g.at_s));
+        if self.history.len() > HISTORY_MAX {
+            self.history.remove(0);
         }
     }
 
@@ -251,5 +287,36 @@ mod tests {
         assert!(!store.systems[&p25_key].talkgroups.contains_key(&9001));
         assert!(store.systems[&tetra_key].talkgroups.contains_key(&9001));
         assert_eq!(store.systems[&tetra_key].protocol, TrunkProtocol::Tetra);
+    }
+
+    #[test]
+    fn grants_are_logged_and_deduplicated_in_history() {
+        let mut store = TrunkStore::default();
+        let id = identity();
+        let mut report = TrunkReport::default();
+        report.grants.push(TrunkGrant {
+            identity: id.clone(),
+            kind: GrantKind::GroupVoice,
+            group: Some(4001),
+            source: Some(1234),
+            target: None,
+            channel: TrunkChannel { hz: Some(852_000_000.0), raw: "1-10".into(), ..TrunkChannel::default() },
+            encrypted: true,
+            emergency: false,
+            priority: None,
+            call: None,
+            at_s: 5.0,
+        });
+        store.apply(&report);
+        assert_eq!(store.history.len(), 1);
+        let e = &store.history[0];
+        assert_eq!(e.group, Some(4001));
+        assert_eq!(e.source, Some(1234));
+        assert_eq!(e.raw, "1-10");
+        assert!(e.encrypted);
+
+        // The same grant repeated within a second is de-duplicated.
+        store.apply(&report);
+        assert_eq!(store.history.len(), 1);
     }
 }

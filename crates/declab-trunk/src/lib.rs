@@ -11,6 +11,7 @@
 //! trunk mode later.
 
 pub mod controller;
+pub mod csv;
 pub mod key;
 pub mod model;
 pub mod persist;
@@ -19,7 +20,7 @@ pub mod store;
 
 pub use controller::{Follower, choose_victim, stale};
 pub use model::{
-    Confidence, FollowChoice, FollowMode, FollowRules, RadioRecord, SystemKey, SystemRecord,
-    TalkgroupRecord,
+    CallEntry, Confidence, FollowChoice, FollowMode, FollowRules, RadioRecord, SystemKey,
+    SystemRecord, TalkgroupRecord,
 };
 pub use store::TrunkStore;

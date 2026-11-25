@@ -137,7 +137,7 @@ fn fill_talkgroup(tg: &mut TalkgroupRecord, _field: &str, pairs: &Pairs) {
     let get = |f: &str| pairs.iter().rev().find(|(k, _)| k == &format!("talkgroup.{id}.{f}")).map(|(_, v)| v.clone());
     tg.name = get("name").unwrap_or_default();
     tg.alias = get("alias").unwrap_or_default();
-    tg.tags = get("tags").unwrap_or_default().split(',').filter(|t| !t.is_empty()).map(String::from).collect();
+    tg.tags = get("tags").unwrap_or_default();
     tg.notes = get("notes").unwrap_or_default();
     tg.confidence = get("confidence").and_then(parse_confidence).unwrap_or_default();
     tg.follow = get("follow").and_then(parse_follow).unwrap_or_default();
@@ -155,7 +155,7 @@ fn fill_radio(r: &mut RadioRecord, _field: &str, pairs: &Pairs) {
     let get = |f: &str| pairs.iter().rev().find(|(k, _)| k == &format!("radio.{id}.{f}")).map(|(_, v)| v.clone());
     r.name = get("name").unwrap_or_default();
     r.alias = get("alias").unwrap_or_default();
-    r.tags = get("tags").unwrap_or_default().split(',').filter(|t| !t.is_empty()).map(String::from).collect();
+    r.tags = get("tags").unwrap_or_default();
     r.notes = get("notes").unwrap_or_default();
     r.confidence = get("confidence").and_then(parse_confidence).unwrap_or_default();
     r.follow = get("follow").and_then(parse_follow).unwrap_or_default();
@@ -204,7 +204,7 @@ pub fn save(sys: &SystemRecord) -> std::io::Result<()> {
     for (id, tg) in &sys.talkgroups {
         put(&mut out, &format!("talkgroup.{id}.name"), &tg.name);
         put(&mut out, &format!("talkgroup.{id}.alias"), &tg.alias);
-        put(&mut out, &format!("talkgroup.{id}.tags"), &tg.tags.join(","));
+        put(&mut out, &format!("talkgroup.{id}.tags"), &tg.tags);
         put(&mut out, &format!("talkgroup.{id}.notes"), &tg.notes);
         put(&mut out, &format!("talkgroup.{id}.confidence"), confidence(&tg.confidence));
         put(&mut out, &format!("talkgroup.{id}.follow"), follow(&tg.follow));
@@ -219,7 +219,7 @@ pub fn save(sys: &SystemRecord) -> std::io::Result<()> {
     for (id, r) in &sys.radios {
         put(&mut out, &format!("radio.{id}.name"), &r.name);
         put(&mut out, &format!("radio.{id}.alias"), &r.alias);
-        put(&mut out, &format!("radio.{id}.tags"), &r.tags.join(","));
+        put(&mut out, &format!("radio.{id}.tags"), &r.tags);
         put(&mut out, &format!("radio.{id}.notes"), &r.notes);
         put(&mut out, &format!("radio.{id}.confidence"), confidence(&r.confidence));
         put(&mut out, &format!("radio.{id}.follow"), follow(&r.follow));
@@ -253,7 +253,7 @@ fn put_opt<T: std::fmt::Display>(out: &mut String, key: &str, value: Option<T>) 
     }
 }
 
-fn confidence(c: &Confidence) -> &'static str {
+pub(crate) fn confidence(c: &Confidence) -> &'static str {
     match c {
         Confidence::Unknown => "unknown",
         Confidence::Suspected => "suspected",
@@ -261,7 +261,7 @@ fn confidence(c: &Confidence) -> &'static str {
     }
 }
 
-fn follow(c: &FollowChoice) -> &'static str {
+pub(crate) fn follow(c: &FollowChoice) -> &'static str {
     match c {
         FollowChoice::Inherit => "inherit",
         FollowChoice::Always => "always",
@@ -277,7 +277,7 @@ fn mode(m: &FollowMode) -> &'static str {
     }
 }
 
-fn parse_confidence(s: String) -> Option<Confidence> {
+pub(crate) fn parse_confidence(s: String) -> Option<Confidence> {
     Some(match s.as_str() {
         "suspected" => Confidence::Suspected,
         "confirmed" => Confidence::Confirmed,
@@ -285,7 +285,7 @@ fn parse_confidence(s: String) -> Option<Confidence> {
     })
 }
 
-fn parse_follow(s: String) -> Option<FollowChoice> {
+pub(crate) fn parse_follow(s: String) -> Option<FollowChoice> {
     Some(match s.as_str() {
         "always" => FollowChoice::Always,
         "never" => FollowChoice::Never,
@@ -333,7 +333,7 @@ mod tests {
             id: 4001,
             name: "Fire Dispatch".into(),
             alias: "FDO".into(),
-            tags: vec!["fire".into(), "dispatch".into()],
+            tags: "fire,dispatch".into(),
             notes: "north site".into(),
             confidence: Confidence::Confirmed,
             follow: FollowChoice::Always,
@@ -369,7 +369,7 @@ mod tests {
         let tg = &loaded.talkgroups[&4001];
         assert_eq!(tg.name, "Fire Dispatch");
         assert_eq!(tg.alias, "FDO");
-        assert_eq!(tg.tags, vec!["fire", "dispatch"]);
+        assert_eq!(tg.tags, "fire,dispatch");
         assert_eq!(tg.notes, "north site");
         assert_eq!(tg.confidence, Confidence::Confirmed);
         assert_eq!(tg.follow, FollowChoice::Always);

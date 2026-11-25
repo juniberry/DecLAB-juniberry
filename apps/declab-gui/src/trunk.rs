@@ -16,6 +16,15 @@ use crate::panels::{AMBER, GREEN};
 const GREY: Color32 = Color32::from_gray(154);
 const TEXT: Color32 = Color32::from_gray(230);
 
+/// The workspace's tabs.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum TrunkTab {
+    #[default]
+    Talkgroups,
+    Radios,
+    History,
+}
+
 /// The workspace's UI state: whether it is open and which system is selected.
 #[derive(Default)]
 pub struct TrunkPage {
@@ -23,6 +32,9 @@ pub struct TrunkPage {
     pub selected: Option<SystemKey>,
     /// Free-text filter over the talkgroup/radio tables.
     pub search: String,
+    pub tab: TrunkTab,
+    /// A one-line status from the last import/export.
+    pub notice: Option<String>,
 }
 
 impl TrunkPage {
@@ -85,27 +97,79 @@ impl TrunkPage {
                 },
             );
             ui.separator();
-            if let Some(sys) = selected.as_ref().and_then(|k| store.systems.get_mut(k)) {
-                let search = self.search.clone();
+            if let Some(key) = selected.clone() {
                 ui.allocate_ui_with_layout(
                     egui::vec2(ui.available_width(), ui.available_height()),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
-                        dirty |= system_header(ui, sys);
+                        {
+                            let Some(sys) = store.systems.get_mut(&key) else { return };
+                            dirty |= system_header(ui, sys);
+                        }
                         ui.separator();
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("search").color(GREY).size(12.0));
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.search)
-                                    .hint_text("name, TG or radio")
-                                    .desired_width(220.0),
-                            );
+                            ui.selectable_value(&mut self.tab, TrunkTab::Talkgroups, "Talkgroups");
+                            ui.selectable_value(&mut self.tab, TrunkTab::Radios, "Radios");
+                            ui.selectable_value(&mut self.tab, TrunkTab::History, "History");
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.button("Import CSV").clicked() {
+                                    if let Some(sys) = store.systems.get_mut(&key) {
+                                        if let Some(path) = rfd::FileDialog::new().add_filter("CSV", &["csv"]).pick_file() {
+                                            match std::fs::read_to_string(&path) {
+                                                Ok(text) => match declab_trunk::csv::import(sys, &text) {
+                                                    Ok(n) => {
+                                                        dirty = true;
+                                                        self.notice = Some(format!("imported {n} records"));
+                                                    }
+                                                    Err(e) => self.notice = Some(format!("import failed: {e}")),
+                                                },
+                                                Err(e) => self.notice = Some(format!("read failed: {e}")),
+                                            }
+                                        }
+                                    }
+                                }
+                                if ui.button("Export CSV").clicked() {
+                                    if let Some(sys) = store.systems.get(&key) {
+                                        if let Some(path) = rfd::FileDialog::new()
+                                            .set_file_name(format!("{}.csv", key.file_stem()))
+                                            .add_filter("CSV", &["csv"])
+                                            .save_file()
+                                        {
+                                            if let Err(e) = std::fs::write(&path, declab_trunk::csv::export(sys)) {
+                                                self.notice = Some(format!("export failed: {e}"));
+                                            } else {
+                                                self.notice = Some("exported".into());
+                                            }
+                                        }
+                                    }
+                                }
+                            });
                         });
-                        egui::ScrollArea::vertical().id_salt("trunk_table").show(ui, |ui| {
-                            dirty |= talkgroups(ui, sys, &search);
-                            ui.add_space(10.0);
-                            dirty |= radios(ui, sys, &search);
-                        });
+                        if let Some(n) = &self.notice {
+                            ui.label(RichText::new(n.as_str()).color(GREY).size(12.0));
+                        }
+                        ui.separator();
+                        match self.tab {
+                            TrunkTab::Talkgroups => {
+                                let Some(sys) = store.systems.get_mut(&key) else { return };
+                                let search = self.search.clone();
+                                search_box(ui, &mut self.search);
+                                egui::ScrollArea::vertical().id_salt("trunk_table").show(ui, |ui| {
+                                    dirty |= talkgroups(ui, sys, &search);
+                                });
+                            }
+                            TrunkTab::Radios => {
+                                let Some(sys) = store.systems.get_mut(&key) else { return };
+                                let search = self.search.clone();
+                                search_box(ui, &mut self.search);
+                                egui::ScrollArea::vertical().id_salt("trunk_table").show(ui, |ui| {
+                                    dirty |= radios(ui, sys, &search);
+                                });
+                            }
+                            TrunkTab::History => {
+                                history(ui, &*store, &key);
+                            }
+                        }
                     },
                 );
             }
@@ -284,6 +348,8 @@ fn talkgroups(ui: &mut Ui, sys: &mut SystemRecord, search: &str) -> bool {
         plain_head(ui, "");
         sort_head(ui, "TG", 1, &mut by);
         dirty |= name_head(ui, 2, &mut by, &mut sys.name_width);
+        plain_head(ui, "tags");
+        plain_head(ui, "notes");
         sort_head(ui, "P", 3, &mut by);
         sort_head(ui, "radios", 4, &mut by);
         sort_head(ui, "last", 5, &mut by);
@@ -298,9 +364,11 @@ fn talkgroups(ui: &mut Ui, sys: &mut SystemRecord, search: &str) -> bool {
             .values_mut()
             .filter(|r| {
                 needle.is_empty()
-                    || format!("TG {}", r.id).to_lowercase().contains(&needle)
+                    || r.id.to_string().contains(&needle)
                     || r.name.to_lowercase().contains(&needle)
                     || r.alias.to_lowercase().contains(&needle)
+                    || r.tags.to_lowercase().contains(&needle)
+                    || r.notes.to_lowercase().contains(&needle)
             })
             .collect();
         rows.sort_by(|a, b| {
@@ -318,6 +386,8 @@ fn talkgroups(ui: &mut Ui, sys: &mut SystemRecord, search: &str) -> bool {
             dirty |= follow_button(ui, &mut r.follow);
             ui.label(RichText::new(r.id.to_string()).color(if r.encrypted { GREY } else { TEXT }));
             dirty |= name_cell(ui, &mut r.name, &r.alias, &r.id.to_string(), name_width);
+            dirty |= ui.add(egui::TextEdit::singleline(&mut r.tags).hint_text("tags").desired_width(90.0)).changed();
+            dirty |= ui.add(egui::TextEdit::singleline(&mut r.notes).hint_text("notes").desired_width(120.0)).changed();
             dirty |= ui.add(egui::DragValue::new(&mut r.priority).range(0..=9).speed(0.1)).changed();
             ui.label(r.radios_seen.len().to_string());
             ui.label(crate::panels::clock((now - r.last_seen).max(0.0)));
@@ -346,6 +416,8 @@ fn radios(ui: &mut Ui, sys: &mut SystemRecord, search: &str) -> bool {
         plain_head(ui, "");
         sort_head(ui, "radio", 1, &mut by);
         dirty |= name_head(ui, 2, &mut by, &mut sys.name_width);
+        plain_head(ui, "tags");
+        plain_head(ui, "notes");
         sort_head(ui, "P", 3, &mut by);
         sort_head(ui, "last TG", 4, &mut by);
         sort_head(ui, "last", 5, &mut by);
@@ -363,6 +435,8 @@ fn radios(ui: &mut Ui, sys: &mut SystemRecord, search: &str) -> bool {
                     || r.id.to_string().contains(&needle)
                     || r.name.to_lowercase().contains(&needle)
                     || r.alias.to_lowercase().contains(&needle)
+                    || r.tags.to_lowercase().contains(&needle)
+                    || r.notes.to_lowercase().contains(&needle)
             })
             .collect();
         rows.sort_by(|a, b| {
@@ -380,6 +454,8 @@ fn radios(ui: &mut Ui, sys: &mut SystemRecord, search: &str) -> bool {
             dirty |= follow_button(ui, &mut r.follow);
             ui.label(RichText::new(r.id.to_string()).color(if r.encrypted { GREY } else { TEXT }));
             dirty |= name_cell(ui, &mut r.name, &r.alias, &r.id.to_string(), name_width);
+            dirty |= ui.add(egui::TextEdit::singleline(&mut r.tags).hint_text("tags").desired_width(90.0)).changed();
+            dirty |= ui.add(egui::TextEdit::singleline(&mut r.notes).hint_text("notes").desired_width(120.0)).changed();
             dirty |= ui.add(egui::DragValue::new(&mut r.priority).range(0..=9).speed(0.1)).changed();
             ui.label(r.group.map_or(String::new(), |g| format!("TG {g}")));
             ui.label(crate::panels::clock((now - r.last_seen).max(0.0)));
@@ -390,4 +466,72 @@ fn radios(ui: &mut Ui, sys: &mut SystemRecord, search: &str) -> bool {
         ui.data_mut(|d| d.insert_temp(sort_id, by));
     });
     dirty
+}
+
+/// The free-text search box over the current table.
+fn search_box(ui: &mut Ui, search: &mut String) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("search").color(GREY).size(12.0));
+        ui.add(
+            egui::TextEdit::singleline(search)
+                .hint_text("name, TG or radio")
+                .desired_width(220.0),
+        );
+    });
+}
+
+/// The session call log for one system, newest first.
+fn history(ui: &mut Ui, store: &TrunkStore, key: &SystemKey) {
+    let entries: Vec<_> = store.history.iter().filter(|e| &e.system == key).collect();
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("History").color(AMBER));
+        ui.label(RichText::new(format!("{} calls this session", entries.len())).color(GREY).size(12.0));
+    });
+    if entries.is_empty() {
+        ui.label(RichText::new("no calls yet").color(GREY));
+        return;
+    }
+    egui::Grid::new("trunk_history").striped(true).spacing(egui::vec2(12.0, 2.0)).show(ui, |ui| {
+        plain_head(ui, "time");
+        plain_head(ui, "kind");
+        plain_head(ui, "TG");
+        plain_head(ui, "src");
+        plain_head(ui, "tgt");
+        plain_head(ui, "channel");
+        plain_head(ui, "freq");
+        plain_head(ui, "");
+        ui.end_row();
+        for e in entries.iter().rev() {
+            ui.label(RichText::new(crate::panels::clock(e.at_s.max(0.0))).color(GREY));
+            ui.label(kind_label(e.kind));
+            ui.label(e.group.map_or(String::new(), |g| g.to_string()));
+            ui.label(e.source.map_or(String::new(), |s| s.to_string()));
+            ui.label(e.target.map_or(String::new(), |t| t.to_string()));
+            ui.label(if e.raw.is_empty() { String::new() } else { e.raw.clone() });
+            ui.label(e.hz.map_or(String::new(), |h| format!("{:.4} MHz", h / 1e6)));
+            let mut flags = String::new();
+            if e.encrypted {
+                flags.push('🔒');
+            }
+            if e.emergency {
+                flags.push('!');
+            }
+            ui.label(flags);
+            ui.end_row();
+        }
+    });
+}
+
+fn kind_label(kind: declab_api::GrantKind) -> &'static str {
+    use declab_api::GrantKind;
+    match kind {
+        GrantKind::GroupVoice => "group",
+        GrantKind::PrivateVoice => "private",
+        GrantKind::GroupData => "gdata",
+        GrantKind::PrivateData => "pdata",
+        GrantKind::Emergency => "emerg",
+        GrantKind::Telephone => "phone",
+        GrantKind::Broadcast => "bcast",
+        GrantKind::Other => "other",
+    }
 }

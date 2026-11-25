@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use declab_api::TrunkProtocol;
+use declab_api::{GrantKind, TrunkProtocol};
 
 /// A stable identity for a system, filename-safe and independent of its
 /// display name.
@@ -103,7 +103,8 @@ pub struct TalkgroupRecord {
     pub name: String,
     /// Over-the-air alias, auto-filled.
     pub alias: String,
-    pub tags: Vec<String>,
+    /// Comma-separated freeform tags.
+    pub tags: String,
     pub notes: String,
     pub confidence: Confidence,
     pub follow: FollowChoice,
@@ -129,7 +130,8 @@ pub struct RadioRecord {
     pub name: String,
     /// Over-the-air alias, auto-filled.
     pub alias: String,
-    pub tags: Vec<String>,
+    /// Comma-separated freeform tags.
+    pub tags: String,
     pub notes: String,
     pub confidence: Confidence,
     pub follow: FollowChoice,
@@ -200,4 +202,20 @@ impl SystemRecord {
             self.last_seen = now;
         }
     }
+}
+
+/// One grant folded into the session's call log.
+#[derive(Debug, Clone)]
+pub struct CallEntry {
+    pub at_s: f64,
+    pub system: SystemKey,
+    pub kind: GrantKind,
+    pub group: Option<u32>,
+    pub source: Option<u32>,
+    pub target: Option<u32>,
+    /// The raw channel identifier ("LPCN 4 TS2", "band 1 ch 0x10").
+    pub raw: String,
+    pub hz: Option<f64>,
+    pub encrypted: bool,
+    pub emergency: bool,
 }

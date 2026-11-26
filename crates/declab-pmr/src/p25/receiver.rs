@@ -117,6 +117,13 @@ pub struct Receiver {
     noise: f32,
     pub stats: Stats,
     events: Vec<Event>,
+    /// An acquiring frame's events, held until the next frame confirms the
+    /// signal is really phase 1. A phase 2 TDMA carrier's periodic
+    /// scrambled stream fits a NID (every NAC is tried) and its TDU decodes
+    /// with no payload to check, so one frame means nothing; a real phase 1
+    /// signal's next frame follows at its declared spacing. Held until then,
+    /// dropped on a miss.
+    held: Vec<Event>,
     tap: Option<Vec<f32>>,
 }
 
@@ -157,6 +164,7 @@ impl Receiver {
             noise: 0.25,
             stats: Stats::default(),
             events: Vec::new(),
+            held: Vec::new(),
             tap: None,
         }
     }
@@ -385,10 +393,18 @@ impl Receiver {
             return false;
         }
         self.pending = None;
+        // While confirming an acquisition, the frame's events go to the
+        // held buffer: they are released only when the next frame decodes,
+        // dropped if it misses (see `held`).
+        let confirming = !self.held.is_empty() && self.track.is_none();
         let (raw, llr) = self.frame_llr(p.tau, n);
         let (good, used_bits) = self.decode(d, &llr);
         self.stats.frames += 1;
         self.stats.duid = Some(d);
+        if confirming {
+            let drained = std::mem::take(&mut self.events);
+            self.held.extend(drained);
+        }
         let end = p.tau + ((used_bits / 2 - 23) * SPS) as f64;
         if good {
             if acquiring {
@@ -422,8 +438,20 @@ impl Receiver {
                 tap.drain(..over);
             }
             self.scan = end as u64;
+            // The frame after an acquisition's frame confirmed: the signal
+            // is really phase 1, its first frame's events may go out.
+            if confirming {
+                let confirmed = std::mem::take(&mut self.held);
+                self.events.splice(0..0, confirmed);
+            }
         } else {
             self.stats.frames_bad += 1;
+            if confirming {
+                // No second frame at the spacing: the acquisition was a
+                // misread (a phase 2 carrier's periodic stream), not a
+                // phase 1 signal.
+                self.held.clear();
+            }
             if acquiring {
                 self.scan = self.scan.max(p.tau as u64 + SPS as u64);
             } else {
@@ -436,6 +464,9 @@ impl Receiver {
     }
 
     fn reject(&mut self, p: Pending) {
+        // A confirming frame rejected at its NID: the acquisition was a
+        // misread after all.
+        self.held.clear();
         self.pending = None;
         if self.track.is_some() {
             self.scan = p.tau as u64 + SPS as u64;

@@ -10,6 +10,12 @@ measured CPU figures, per-decoder design notes, and the rationale behind
 non-obvious choices. Read the relevant section before changing a decoder. The
 document says to update it when a decision changes.
 
+GopherTrunk (https://gophertrunk.org/) is the source of record for
+reverse-engineered digital-radio protocol documentation: its Field Guide
+(`/reference/`) documents the layouts the published specs hide (vendor
+opcodes, talker alias, TDMA framing). Its Apache-2.0 source may be ported
+with attribution; collected notes live in `docs/references/`.
+
 ## Commands
 
 ```bash

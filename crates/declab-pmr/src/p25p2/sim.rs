@@ -6,7 +6,7 @@
 use super::scramble::Scrambler;
 use super::{
     CHANNEL_OF, DUID_AT, ESS_A_AT, ESS_B_AT, I_ISCH, MacMsg, MacOp, MacPdu, S_ISCH, SLOT_SYMBOLS,
-    SUPERFRAME, SYMBOL_RATE, VOICE_AT, acch_dibits, acch_layout, crc12, duid, duid_codeword,
+    SUPERFRAME, SYMBOL_RATE, VOICE_AT, acch_dibits, acch_layout, crc12, lcch_field, duid, duid_codeword,
     i_isch_value, rs63, scrambled,
 };
 use crate::dmr::ambe;
@@ -21,6 +21,9 @@ pub enum Burst {
     V2 { frames: [[u8; 49]; 2], ess_a: [u8; 28] },
     Facch(MacPdu),
     Sacch(MacPdu),
+    /// An LCCH burst (a phase 2 control channel): a MAC PDU and its colour
+    /// code (NAC).
+    Lcch(MacPdu, u16),
 }
 
 /// The encryption sync (ALGID, KID, MI) as 16 hexbits, and its RS parity.
@@ -130,6 +133,35 @@ impl Site {
                     .collect();
                 put_bits(&mut b, &acch_dibits(fast), &sent_bits);
                 if fast { duid::FACCH_S } else { duid::SACCH_S }
+            }
+            Burst::Lcch(p, nac) => {
+                // The LCCH: 164 MAC bits + CRC-16 = 30 hexbits at the same
+                // shortened position a SACCH's data starts, unscrambled
+                // (DUID 13).
+                let bytes = p.to_bytes(18);
+                let mut msg = vec![0u8; 21];
+                msg[..18].copy_from_slice(&bytes);
+                msg[19] = (nac >> 4) as u8;
+                msg[20] = ((nac & 0xf) << 4) as u8;
+                let mut bits: Vec<u8> = msg[..21]
+                    .iter()
+                    .flat_map(|&x| (0..8).rev().map(move |i| (x >> i) & 1))
+                    .take(164)
+                    .collect();
+                let c = lcch_field(&bits);
+                bits.extend((0..16).rev().map(|i| ((c >> i) & 1) as u8));
+                let mut word = [0u8; rs63::K];
+                for (k, h) in bits.chunks(6).enumerate() {
+                    word[5 + k] = h.iter().fold(0, |a, &x| (a << 1) | x);
+                }
+                let par = rs63::encode(&word);
+                let full: Vec<u8> = word.iter().chain(&par).copied().collect();
+                let sent_bits: Vec<u8> = full[5..57]
+                    .iter()
+                    .flat_map(|&h| (0..6).rev().map(move |i| (h >> i) & 1))
+                    .collect();
+                put_bits(&mut b, &acch_dibits(false), &sent_bits);
+                duid::LCCH
             }
         };
         if scrambled(d_type) {

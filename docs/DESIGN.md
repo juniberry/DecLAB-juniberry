@@ -279,6 +279,12 @@ DecLAB is GPL-3.0-or-later, so DAB+ uses libxaac (§20).
   edges, centred). Left-drag inside: the channel moves (100 Hz steps, onto
   the raster on release). A move within half the bandwidth, or a new
   bandwidth, does not reset the decoder (it would mute during a drag).
+- **Bandwidth selector** (2026-11-25): a digit widget beside the top bar's
+  frequency display ("bw"), kHz with one decimal, the same interactions
+  (scroll/click steps a digit, right-click zeroes from that digit). It
+  edits the selected VFO's bandwidth (`bandwidth_hz` clamped to the
+  source's rate) and applies it through `set_channel_at`, as the band
+  drag does; the Settings window's General page keeps the same control.
 - **The card** (`declab_api::Card` + `Gauge`): DecDVB-T's layout (title bar
   in the family colour with the frequency, a big headline with the margin
   beside it, a bar ticked at what is needed, label/value pairs two a row,
@@ -1525,3 +1531,60 @@ sound.
   finds an inverted carrier by itself (its card says "Spectrum inverted").
   A decoder that does not would need the samples turned over, which this
   does not do. The view turns back when a VFO without the tick is selected.
+
+## 36. Trunk-tracking workspace (2026-11-25)
+
+Supersedes the follow-everything policy in section 34: the old
+`App::follow_calls` (open a VFO for every grant) is replaced by a
+protocol-agnostic trunk store and a rules-driven follow controller.
+
+- **Crate** `crates/declab-trunk` (no egui, no serialization dependency):
+  `model` (systems, talkgroups, radios, band plan, channel map), `store`
+  (report ingestion, session history/signalling logs), `key` (stable
+  per-system filename-safe key), `persist` (per-system `key=value` files),
+  `rules` (follow decision + priority), `controller` (`choose_victim`,
+  `stale`), `csv` (RFC 4180 import/export).
+- **API** (`declab-api`): `TrunkReport` carries `status`, `grants`,
+  `calls`, `aliases`, `sites`, `channel_freqs`, `signals`; `TrunkChannel`
+  adds `lpcn`; `Command::Trunk` carries `FocusCall` for TETRA.
+- **Protocols** — P25 phase 1 status + grants; P25 phase 2 control channel
+  (2026-11-25): the LCCH burst (DUID 13, unscrambled) decodes with the same
+  RS (63,35) burst a SACCH uses, 30 hexbits of data (164 MAC bits + a CRC-16
+  as OP25's `crc16` reads it; `lcch_crc`/`lcch_field` in `p25p2::mod`); the
+  scrambled DUID 4 (the IECI) stays undecoded. Its MAC messages' abbreviated
+  form (top bits 01) converts to phase 1 TSBKs (OP25 `convert_abbrev_msg`),
+  so grants, IDEN updates, NET_STATUS and RFSS_STATUS all flow through the
+  phase 1 TSBK handling — the `p25p2` adapter keeps its own band map and
+  emits status and grants, and a NET_STATUS seeds the system's scrambling.
+  DMR Tier III grants plus `Chan_Freq` (C_BCAST announcement 5 and its MBC
+  continuation) into a per-channel LPCN→frequency map, with a manual
+  base+step fallback; TETRA status and same-carrier grants, followed by
+  `FocusCall` (which mutes every timeslot but the focused call). NXDN CAC is
+  not decoded yet.
+- **Follow controller** (`App::trunk_follow`): per-system `FollowRules`
+  (mode, private, encrypted, emergency, max, hang, preempt); a follower VFO
+  opens on a grant, is evicted by priority, and closes after hang.
+  TETRA same-carrier calls focus the control VFO instead of opening one.
+- **GUI** — a separate native window (a deferred viewport over
+  `Arc<Mutex<TrunkState>>`, repainting on its own ~250 ms cadence, not
+  every frame), opened with the top-bar "Trunking" button. Tabs:
+  Talkgroups, Radios, History, Signalling; inline name/tags/notes editing,
+  per-system CSV import/export and delete. Talkgroup/radio ids turn green
+  while their call is heard (from the follower's lock), a red ● marks a
+  call being recorded, and a "live only" filter hides idle rows.
+- **Recording** — a per-record `record` flag; the controller writes one
+  16-bit WAV per followed call to `<config>/recordings/` and finishes it on
+  call end/retune/exit. TETRA records the control VFO's focused audio.
+- **Frequency-error correction** (2026-11-25): a radio's tuning error
+  (measured on a real capture at −5.6 kHz) put every follower on a
+  band-plan frequency 5–6 kHz from the true carrier — the traffic hunt
+  never locked and calls had no audio. The control channel's own band and
+  channel number (NET_STATUS/RFSS_STATUS) versus where the decoder
+  measures it (tuner centre + demod offset) gives the error; grants' band
+  plan frequencies are corrected by it (`freq_correction` in the P25 and
+  phase 2 adapters, applied while |error| < 20 kHz, logged once per
+  change). The control identity's `control_hz` is likewise the measured
+  frequency. Test: `grants_are_corrected_for_the_tuners_frequency_error`.
+- **CLI** — `declab run <decoder> --trunk` prints trunk reports headless.
+- **Tests** — `declab-trunk` 21, `declab-decoders` 41, `declab-engine` 3,
+  `declab-gui` 46. Remaining: NXDN CAC, DMR/OTA aliases.

@@ -102,6 +102,17 @@ struct P25 {
     system_id: Option<u16>,
     rfss: Option<u8>,
     site: Option<u8>,
+    /// The control channel's own band and channel number (from
+    /// NET_STATUS/RFSS_STATUS), so the device's frequency error can be
+    /// measured: the tuner's centre plus the decoder's measured offset,
+    /// less where the band plan puts the control channel, is the error to
+    /// subtract from every grant's computed frequency. Without this a
+    /// radio with a few kHz of tuning error opens followers that never
+    /// lock (the traffic carrier sits half a channel away from where the
+    /// band plan put it).
+    control_channel: Option<(u8, u16)>,
+    /// The correction last reported, so it is logged once.
+    logged_correction: Option<f64>,
     /// The channel's RF frequency (the block's 0 Hz), Hz.
     control_hz: f64,
     /// The last status sent, to avoid repeating it.
@@ -135,6 +146,8 @@ impl P25 {
             system_id: None,
             rfss: None,
             site: None,
+            control_channel: None,
+            logged_correction: None,
             control_hz: 0.0,
             last_status: None,
             recent: VecDeque::new(),
@@ -262,7 +275,9 @@ impl P25 {
     }
 
     /// The system identity as it stands. The store crate fills the stable
-    /// key; here only the fields the TSBKs have revealed.
+    /// key; here only the fields the TSBKs have revealed. The control
+    /// frequency is the tuner's centre plus the decoder's measured offset:
+    /// where the control channel actually is, not where it was tuned.
     fn identity(&self) -> TrunkIdentity {
         TrunkIdentity {
             protocol: TrunkProtocol::P25,
@@ -271,9 +286,22 @@ impl P25 {
             rfss: self.rfss,
             site: self.site,
             nac: self.rx.stats.nac,
-            control_hz: self.control_hz,
+            control_hz: self.control_hz + self.rx.stats.offset_hz as f64,
             ..TrunkIdentity::default()
         }
+    }
+
+    /// The device's frequency error: where the control channel really is
+    /// (tuner centre plus the decoder's measured offset) less where its band
+    /// and channel number put it. Grants' band-plan frequencies are computed
+    /// from the same base, so the error moves them all equally. Only
+    /// believable errors (± half a channel) are applied.
+    fn freq_correction(&self) -> Option<f64> {
+        let (band, ch) = self.control_channel?;
+        let plan = self.bands.get(&band)?.downlink_hz(ch);
+        let measured = self.control_hz + self.rx.stats.offset_hz as f64;
+        let c = measured - plan;
+        (c.abs() < 20_000.0).then_some(c)
     }
 
     /// A grant as a trunk event, for the store. The `Follow` path above stays
@@ -290,7 +318,10 @@ impl P25 {
         emergency: bool,
         out: &mut Sink,
     ) {
-        let hz = self.bands.get(&band).map(|b| b.downlink_hz(channel));
+        let hz = self
+            .bands
+            .get(&band)
+            .map(|b| b.downlink_hz(channel) + self.freq_correction().unwrap_or(0.0));
         out.trunk.grants.push(TrunkGrant {
             identity: self.identity(),
             kind,
@@ -367,19 +398,21 @@ impl P25 {
                     );
                 }
             }
-            Tsbk::NetStatus { wacn, system, .. } => {
+            Tsbk::NetStatus { wacn, system, band, channel } => {
                 self.wacn = Some(wacn);
                 self.system_id = Some(system);
+                self.control_channel = Some((band, channel));
                 // Phase 2 traffic channels are scrambled with WACN, system
                 // and the NAC: hand the seed to them.
                 if let Some(nac) = self.rx.stats.nac {
                     declab_pmr::p25p2::receiver::remember_seed(declab_pmr::p25p2::scramble::seed(wacn, system, nac));
                 }
             }
-            Tsbk::RfssStatus { system, rfss, site, .. } => {
+            Tsbk::RfssStatus { system, rfss, site, band, channel } => {
                 self.system_id = Some(system);
                 self.rfss = Some(rfss);
                 self.site = Some(site);
+                self.control_channel = Some((band, channel));
             }
             _ => {}
         }
@@ -590,6 +623,20 @@ impl Decoder for P25 {
         self.rx.process(block.iq, &mut self.events);
         self.now_s = (block.first_sample + block.iq.len() as u64) as f64 / block.tuning.sample_rate;
         self.control_hz = block.tuning.center_hz;
+        // The frequency error, once the control channel's number and the
+        // band plan are both known: report it once per correction change.
+        if let Some(c) = self.freq_correction()
+            && self.logged_correction != Some(c)
+            && c.abs() > 500.0
+        {
+            self.note(
+                format!(
+                    "frequency error {c:+.0} Hz (control channel measured off its band-plan spot), grants corrected"
+                ),
+                out,
+            );
+            self.logged_correction = Some(c);
+        }
         self.take_events(out);
         self.since_report += block.iq.len();
         if self.since_report as f64 >= block.tuning.sample_rate / 10.0 {
@@ -608,6 +655,8 @@ impl Decoder for P25 {
         self.system_id = None;
         self.rfss = None;
         self.site = None;
+        self.control_channel = None;
+        self.logged_correction = None;
         self.last_status = None;
     }
 }
@@ -695,6 +744,67 @@ mod tests {
         assert!(
             log.iter()
                 .any(|l| l == "grant TG 101 ← 77 on 851.10625 MHz"),
+            "{log:#?}"
+        );
+    }
+
+    /// A tuner whose centre frequency is off: the control channel is 10 kHz
+    /// from where the band plan (and so every grant) puts it. The grants
+    /// must be corrected to where the carriers actually are, or a follower
+    /// VFO tunes 10 kHz away from its traffic channel and never locks.
+    #[test]
+    fn grants_are_corrected_for_the_tuners_frequency_error() {
+        let error = 1_000.0;
+        let cc = 851_106_250.0; // band 1 channel 0x10, base 851_006_250
+        let (mut bits, _frames) = sim::call(
+            0x293,
+            &Lc::GroupVoice { opts: ServiceOptions(0), group: 101, source: 1_234_567 },
+            1,
+        );
+        let iden = Tsbk::Iden {
+            id: 1,
+            band: Band { base_hz: 851_006_250.0, spacing_hz: 6250.0, slots: 1 },
+        };
+        let net = Tsbk::NetStatus { wacn: 0xBEE00, system: 0x3A1, band: 1, channel: 0x10 };
+        let grant = Tsbk::GroupGrant {
+            opts: ServiceOptions(0),
+            band: 1,
+            channel: 0x10,
+            group: 101,
+            source: 77,
+        };
+        for _ in 0..4 {
+            bits.extend(sim::tsdu(0x293, &[iden, net, grant]));
+        }
+        let mut iq = sim::modulate(&bits, RATE, 0.1);
+        // The signal is +10 kHz from the tuner's labelled centre.
+        sim::add_noise(&mut iq, RATE, 20.0, error, 4);
+        let mut d = Factory.create();
+        let tuning = Tuning { center_hz: cc, sample_rate: RATE, generation: 0 };
+        let (mut log, mut trunk_grants) = (Vec::new(), Vec::new());
+        for (n, chunk) in iq.chunks(2_400).enumerate() {
+            let block = Block {
+                iq: chunk,
+                tuning,
+                first_sample: n as u64 * 2_400,
+                dropped_before: 0,
+                live: false,
+            };
+            let mut sink = Sink::default();
+            d.process(&block, &mut sink);
+            log.append(&mut sink.log);
+            trunk_grants.append(&mut sink.trunk.grants);
+        }
+        // The control channel really is at cc + error, so the measured error
+        // is +1 kHz and the grant's carrier is 1 kHz up from the band plan.
+        assert!(
+            trunk_grants
+                .iter()
+                .any(|g| g.group == Some(101) && (g.channel.hz.unwrap() - (cc + 0.0 + error)).abs() < 1_000.0),
+            "{trunk_grants:?}"
+        );
+        assert!(
+            log.iter().any(|l| l.contains("frequency error")),
             "{log:#?}"
         );
     }

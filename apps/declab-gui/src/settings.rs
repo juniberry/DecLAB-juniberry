@@ -9,6 +9,7 @@
 use declab_api::{Command, DecoderFactory, Family, Panel};
 use eframe::egui::{self, Color32, RichText};
 
+use crate::freq_display;
 use crate::wheel::family_colour;
 
 /// What the window changed this frame.
@@ -105,7 +106,7 @@ fn general(ui: &mut egui::Ui, current: &str, bandwidth_hz: &mut f64, volume: &mu
         let mut khz = *bandwidth_hz / 1e3;
         let speed = khz * 0.01;
         if ui
-            .add(egui::DragValue::new(&mut khz).range(0.5..=10_000.0).speed(speed).suffix(" kHz").max_decimals(1))
+            .add(egui::DragValue::new(&mut khz).range(0.5..=freq_display::BW_MAX_HZ / 1e3).speed(speed).suffix(" kHz").max_decimals(1))
             .changed()
         {
             *bandwidth_hz = khz * 1e3;

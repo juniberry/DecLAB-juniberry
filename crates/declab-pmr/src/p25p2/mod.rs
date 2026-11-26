@@ -197,6 +197,41 @@ pub fn crc12(bits: &[u8]) -> u16 {
     r ^ 0xfff
 }
 
+/// The LCCH's CRC-16, as OP25's `crc16` computes it: the message's bits
+/// (most significant first) divided by x¹²+x⁵+1 with the 17th bit checked,
+/// the result complemented. An LCCH is valid when all 180 bits, the message
+/// and its field, read zero through the same function. Note this is not the
+/// phase 1 TSBK's CCITT CRC: it is the TDMA control channel's own.
+pub fn lcch_crc(bits: &[u8]) -> u16 {
+    let poly = (1u32 << 12) | (1 << 5) | 1;
+    let mut crc: u32 = 0;
+    for &b in bits {
+        crc = ((crc << 1) | u32::from(b & 1)) & 0x1ffff;
+        if crc & 0x10000 != 0 {
+            crc = (crc & 0xffff) ^ poly;
+        }
+    }
+    (crc ^ 0xffff) as u16
+}
+
+/// The 16-bit field an LCCH stores after its 164 message bits so that
+/// [`lcch_crc`] over the whole reads zero. The CRC's register is linear in
+/// the appended bits and passes them through unchanged (its feedback only
+/// fires from the state's top bit, which the field's bits leave clear), so
+/// the field is simply the complement of the register after the message and
+/// 16 zeros.
+pub fn lcch_field(msg: &[u8]) -> u16 {
+    let poly = (1u32 << 12) | (1 << 5) | 1;
+    let mut crc: u32 = 0;
+    for &b in msg.iter().chain(std::iter::repeat_n(&0u8, 16)) {
+        crc = ((crc << 1) | u32::from(b & 1)) & 0x1ffff;
+        if crc & 0x10000 != 0 {
+            crc = (crc & 0xffff) ^ poly;
+        }
+    }
+    (crc ^ 0xffff) as u16
+}
+
 /// The MAC PDU's opcode (its first byte's top three bits).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MacOp {
@@ -525,5 +560,13 @@ mod tests {
         assert_eq!(MacPdu::parse(&p.to_bytes(21)), p);
         let q = MacPdu { op: MacOp::Ptt, ptt: Some((7_654_321, 33, 0x80, 0)), messages: vec![] };
         assert_eq!(MacPdu::parse(&q.to_bytes(18)), q);
+    }
+
+    #[test]
+    fn crc16_field_makes_the_whole_read_zero() {
+        let msg: Vec<u8> = (0..164).map(|i| ((i * 11 + i / 5) % 4 == 0) as u8).collect();
+        let mut with_field = msg.clone();
+        with_field.extend((0..16).rev().map(|i| ((lcch_field(&msg) >> i) & 1) as u8));
+        assert_eq!(lcch_crc(&with_field), 0);
     }
 }

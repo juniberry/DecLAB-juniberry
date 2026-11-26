@@ -21,8 +21,8 @@
 use super::scramble::{Model, Scrambler};
 use super::{
     CHANNEL_OF, DUID_AT, ESS_A_AT, ESS_B_AT, I_ISCH, MacPdu, S_ISCH, SLOT_SYMBOLS, SUPERFRAME,
-    VOICE_AT, acch_dibits, acch_layout, crc12, duid, duid_codeword, has_s_isch, i_isch_timeslot,
-    rs63, scramble, scrambled,
+    VOICE_AT, acch_dibits, acch_layout, crc12, lcch_crc, duid, duid_codeword, has_s_isch,
+    i_isch_timeslot, rs63, scramble, scrambled,
 };
 use crate::dmr::ambe::{self, AmbeFrame};
 use crate::fsk4::{Iq, rrc};
@@ -50,6 +50,9 @@ pub enum Event {
     Voice { ch: u8, frames: Vec<AmbeFrame> },
     /// A MAC PDU that passed its CRC: from a FACCH (`fast`) or SACCH.
     Mac { ch: u8, fast: bool, pdu: MacPdu },
+    /// An LCCH burst (a phase 2 control channel): a MAC PDU whose colour
+    /// code (NAC) came with it.
+    Lcch { nac: u16, pdu: MacPdu },
     /// The encryption sync from a 2V burst's ESS (ALGID 0x80 is clear).
     Encryption { ch: u8, algid: u8, kid: u16 },
     /// The scrambling's seed has been found (or was given).
@@ -68,8 +71,10 @@ pub struct Stats {
     pub voice_held: u64,
     pub acch_ok: u64,
     pub crc_fail: u64,
-    /// LCCH bursts: a phase 2 control channel (not decoded).
+    /// LCCH bursts: a phase 2 control channel.
     pub lcch: u64,
+    /// LCCH PDUs whose CRC passed.
+    pub lcch_ok: u64,
     pub sync_quality: f32,
     pub sync_snr_db: f32,
     pub eye_snr_db: f32,
@@ -536,6 +541,19 @@ impl Receiver {
         let ch = CHANNEL_OF[ts];
         if d == duid::LCCH || d == duid::LCCH_S {
             self.stats.lcch += 1;
+            if d == duid::LCCH_S {
+                // The scrambled LCCH carries only the IECI (OP25 does not
+                // decode it either).
+                return;
+            }
+            match self.lcch_decode(llr) {
+                Some((nac, pdu)) => {
+                    self.stats.lcch_ok += 1;
+                    self.stats.acch_ok += 1;
+                    self.events.push(Event::Lcch { nac, pdu });
+                }
+                None => self.stats.crc_fail += 1,
+            }
             return;
         }
         if !matches!(d, duid::V4 | duid::V2 | duid::SACCH_S | duid::FACCH_S | duid::SACCH | duid::FACCH) {
@@ -650,6 +668,24 @@ impl Receiver {
         let (j0, sent, len) = acch_layout(fast);
         let dib = acch_dibits(fast);
         let soft: Vec<f32> = dib.iter().flat_map(|&i| [l[b(i)], l[b(i) + 1]]).collect();
+        let w = self.rs_word(j0, sent, &soft)?;
+        let bits: Vec<u8> = w[j0..j0 + (len + 12) / 6]
+            .iter()
+            .flat_map(|&h| (0..6).rev().map(move |i| (h >> i) & 1))
+            .collect();
+        let crc = bits[len..len + 12].iter().fold(0u16, |a, &x| (a << 1) | u16::from(x));
+        if crc12(&bits[..len]) != crc {
+            return None;
+        }
+        let bytes: Vec<u8> = bits[..len].chunks(8).map(|c| c.iter().fold(0u8, |a, &x| (a << 1) | x)).collect();
+        Some(MacPdu::parse(&bytes))
+    }
+
+    /// The corrected RS (63,35) word of a burst: `sent` hexbits at `j0` on,
+    /// the shortened front and punctured tail erased, with a second try that
+    /// erases the least reliable hexbits too. `soft` is two soft values a
+    /// hexbit, in burst order.
+    fn rs_word(&self, j0: usize, sent: usize, soft: &[f32]) -> Option<[u8; rs63::N]> {
         let mut word = [0u8; rs63::N];
         for k in 0..sent {
             word[j0 + k] = soft[6 * k..6 * k + 6].iter().fold(0u8, |a, &x| (a << 1) | u8::from(x < 0.0));
@@ -668,16 +704,36 @@ impl Receiver {
             w = word;
             ok = rs63::decode(&mut w, &er, j0).is_some();
         }
-        let bits: Vec<u8> = w[j0..j0 + (len + 12) / 6]
+        ok.then_some(w)
+    }
+
+    /// An LCCH burst (DUID 13, unscrambled): the same RS burst as a SACCH
+    /// with its hexbits at the same shortened position, but 180 data bits
+    /// and a CRC-16 (OP25 `handle_acch_frame` with `is_lcch`; the scrambled
+    /// DUID 4 is the IECI and is not supported). The PDU opens with a MAC
+    /// header byte, whose abbreviated messages (their top bits 01) convert
+    /// to phase 1 TSBKs; the colour code (NAC) is the last 12 message bits,
+    /// as OP25's MAC_SIGNAL reads it.
+    fn lcch_decode(&self, l: &[f32]) -> Option<(u16, MacPdu)> {
+        let b = |i: usize| 2 * (i - 10);
+        let soft: Vec<f32> = acch_dibits(false)
+            .iter()
+            .flat_map(|&i| [l[b(i)], l[b(i) + 1]])
+            .collect();
+        let w = self.rs_word(5, 52, &soft)?;
+        let bits: Vec<u8> = w[5..35]
             .iter()
             .flat_map(|&h| (0..6).rev().map(move |i| (h >> i) & 1))
             .collect();
-        let crc = bits[len..len + 12].iter().fold(0u16, |a, &x| (a << 1) | u16::from(x));
-        if !ok || crc12(&bits[..len]) != crc {
+        if lcch_crc(&bits) != 0 {
             return None;
         }
-        let bytes: Vec<u8> = bits[..len].chunks(8).map(|c| c.iter().fold(0u8, |a, &x| (a << 1) | x)).collect();
-        Some(MacPdu::parse(&bytes))
+        let nac = bits[152..164].iter().fold(0u16, |a, &x| (a << 1) | u16::from(x));
+        let bytes: Vec<u8> = bits[..168]
+            .chunks(8)
+            .map(|c| c.iter().fold(0u8, |a, &x| (a << 1) | x))
+            .collect();
+        Some((nac, MacPdu::parse(&bytes)))
     }
 
     fn afc_step(&mut self, delta: f32) {

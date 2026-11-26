@@ -13,14 +13,15 @@
 //! has been quiet a second (as DMR's two slots). Encrypted calls are logged
 //! but not played.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use crate::heard::HeardList;
 use declab_api::{
-    Audio, Block, Card, Decoder, DecoderFactory, DecoderInfo, Family, Gauge, InputSpec, Iq, Lock,
-    Sink,
+    Audio, Block, Card, Decoder, DecoderFactory, DecoderInfo, Family, Gauge, GrantKind, InputSpec,
+    Iq, Lock, Sink, TrunkChannel, TrunkGrant, TrunkIdentity, TrunkProtocol, TrunkSignal, TrunkStatus,
 };
 use declab_pmr::dmr::ambe::AmbeFrame;
+use declab_pmr::p25::{Band, Tsbk};
 use declab_pmr::p25p2::receiver::{RATE, SNR_GATE_DB};
 use declab_pmr::p25p2::{Event, MacMsg, MacOp, MacPdu, Receiver, scramble};
 use declab_pmr::vocoder::ambe2::{self, Ambe2Decoder, FrameKind};
@@ -132,6 +133,30 @@ struct P25p2 {
     frames_out: u64,
     pcm8: Vec<f32>,
     pcm48: Vec<f32>,
+    /// Channel identifier bands the LCCH's IDEN updates have given, by
+    /// their 4-bit id: what turns a grant's band+channel into a frequency.
+    bands: HashMap<u8, Band>,
+    /// The system identity, as the LCCH's TSBKs have revealed it.
+    wacn: Option<u32>,
+    system_id: Option<u16>,
+    rfss: Option<u8>,
+    site: Option<u8>,
+    /// The colour code (NAC) the LCCH's signal carries, if any has arrived.
+    nac: Option<u16>,
+    /// The channel's RF frequency (the block's 0 Hz), Hz.
+    control_hz: f64,
+    /// The last status sent, to avoid repeating it.
+    last_status: Option<TrunkStatus>,
+    /// The last non-grant TSBKs logged, so repeats are logged once.
+    last_tsbk: Vec<Tsbk>,
+    /// The system text logged (RFSS status), so it is logged once.
+    system_text: Option<String>,
+    /// The control channel's own band and channel number (from
+    /// NET_STATUS/RFSS_STATUS), for the device's frequency error (see the
+    /// phase 1 adapter's `control_channel`).
+    control_channel: Option<(u8, u16)>,
+    /// The correction last reported, so it is logged once.
+    logged_correction: Option<f64>,
 }
 
 impl P25p2 {
@@ -154,6 +179,18 @@ impl P25p2 {
             frames_out: 0,
             pcm8: Vec::with_capacity(4 * ambe2::FRAME),
             pcm48: Vec::with_capacity(24 * ambe2::FRAME),
+            bands: HashMap::new(),
+            wacn: None,
+            system_id: None,
+            rfss: None,
+            site: None,
+            nac: None,
+            control_hz: 0.0,
+            last_status: None,
+            last_tsbk: Vec::new(),
+            system_text: None,
+            control_channel: None,
+            logged_correction: None,
         }
     }
 
@@ -289,6 +326,214 @@ impl P25p2 {
         });
     }
 
+    /// The system identity as it stands. The store crate fills the stable
+    /// key; here only the fields the LCCH has revealed.
+    fn identity(&self) -> TrunkIdentity {
+        TrunkIdentity {
+            protocol: TrunkProtocol::P25,
+            wacn: self.wacn,
+            system_id: self.system_id,
+            rfss: self.rfss,
+            site: self.site,
+            nac: self.nac,
+            control_hz: self.control_hz,
+            ..TrunkIdentity::default()
+        }
+    }
+
+    /// A grant's channel as text, with its frequency once its band is known.
+    fn channel(&self, band: u8, ch: u16) -> String {
+        match self.bands.get(&band) {
+            Some(b) => format!("{:.5} MHz", b.downlink_hz(ch) / 1e6),
+            None => format!("{band}-{ch}"),
+        }
+    }
+
+    /// The device's frequency error, as the phase 1 adapter measures it
+    /// (see `control_channel`), so the LCCH-resolved grants land on the
+    /// carriers where they actually are.
+    fn freq_correction(&self) -> Option<f64> {
+        let (band, ch) = self.control_channel?;
+        let plan = self.bands.get(&band)?.downlink_hz(ch);
+        let measured = self.control_hz + self.rx.stats.offset_hz as f64;
+        let c = measured - plan;
+        (c.abs() < 20_000.0).then_some(c)
+    }
+
+    /// A grant as a trunk event, for the store: followers are seeded from
+    /// these (the phase 2 traffic channel decodes voice, and the seed for
+    /// its scrambling comes from the control channel's identity).
+    fn trunk_grant(
+        &self,
+        kind: GrantKind,
+        band: u8,
+        channel: u16,
+        group: Option<u32>,
+        source: Option<u32>,
+        target: Option<u32>,
+        encrypted: bool,
+        emergency: bool,
+        out: &mut Sink,
+    ) {
+        let hz = self.bands.get(&band).map(|b| b.downlink_hz(channel) + self.freq_correction().unwrap_or(0.0));
+        out.trunk.grants.push(TrunkGrant {
+            identity: self.identity(),
+            kind,
+            group,
+            source,
+            target,
+            channel: TrunkChannel {
+                hz,
+                raw: self.channel(band, channel),
+                slot: None,
+                lpcn: None,
+                same_carrier: false,
+            },
+            encrypted,
+            emergency,
+            priority: None,
+            call: None,
+            at_s: self.now_s,
+        });
+    }
+
+    /// An LCCH PDU: its MAC messages, whose abbreviated form (the top bits
+    /// 01, as OP25's `convert_abbrev_msg`) carries the phase 1 TSBKs a
+    /// phase 2 control channel sends.
+    fn lcch(&mut self, nac: u16, pdu: MacPdu, out: &mut Sink) {
+        self.nac = Some(nac);
+        for m in pdu.messages {
+            match m {
+                MacMsg::Other { op, ref bytes } if op >> 6 == 1 && bytes.len() >= 9 => {
+                    // Abbreviated message → TSBK: the opcode with the LB bit
+                    // set, no manufacturer, the message's eight data bytes.
+                    let mut word = [0u8; 10];
+                    word[0] = 0x80 | (op & 0x3f);
+                    word[2..10].copy_from_slice(&bytes[1..9]);
+                    let t = Tsbk::parse(&word);
+                    self.tsbk(t, out);
+                }
+                m => {
+                    if self.last_msgs.contains(&m) {
+                        continue;
+                    }
+                    self.last_msgs.push(m.clone());
+                    if self.last_msgs.len() > 32 {
+                        self.last_msgs.remove(0);
+                    }
+                    self.note("CC".into(), m.to_string(), out);
+                }
+            }
+        }
+    }
+
+    /// A TSBK that arrived inside an LCCH: the same handling as the phase 1
+    /// control channel's — bands, grants, the system identity (whose WACN
+    /// and system also seed this system's traffic channels' scrambling).
+    fn tsbk(&mut self, t: Tsbk, out: &mut Sink) {
+        if let Tsbk::Iden { id, band } = t {
+            self.bands.insert(id, band);
+        }
+        out.trunk.signals.push(TrunkSignal {
+            identity: self.identity(),
+            at_s: self.now_s,
+            text: t.to_string(),
+            raw: Vec::new(),
+        });
+        match t {
+            Tsbk::GroupGrant { opts, band, channel, group, source } => {
+                self.trunk_grant(
+                    GrantKind::GroupVoice,
+                    band,
+                    channel,
+                    Some(u32::from(group)),
+                    Some(source),
+                    None,
+                    opts.encrypted(),
+                    opts.emergency(),
+                    out,
+                );
+                self.note("CC".into(), format!("grant TG {group} ← {source} on {}", self.channel(band, channel)), out);
+            }
+            Tsbk::UnitGrant { band, channel, target, source } => {
+                self.trunk_grant(
+                    GrantKind::PrivateVoice,
+                    band,
+                    channel,
+                    None,
+                    Some(source),
+                    Some(target),
+                    false,
+                    false,
+                    out,
+                );
+                self.note("CC".into(), format!("grant {source} → {target} on {}", self.channel(band, channel)), out);
+            }
+            Tsbk::GroupGrantUpdate { a, b } => {
+                for (band, ch, group) in std::iter::once(a).chain(b) {
+                    self.trunk_grant(
+                        GrantKind::GroupVoice,
+                        band,
+                        ch,
+                        Some(u32::from(group)),
+                        None,
+                        None,
+                        false,
+                        false,
+                        out,
+                    );
+                }
+                let mut s = format!("TG {} on {}", a.2, self.channel(a.0, a.1));
+                if let Some(b) = b {
+                    s += &format!(", TG {} on {}", b.2, self.channel(b.0, b.1));
+                }
+                self.note("CC".into(), format!("grant update {s}"), out);
+            }
+            Tsbk::NetStatus { wacn, system, band, channel } => {
+                self.wacn = Some(wacn);
+                self.system_id = Some(system);
+                self.control_channel = Some((band, channel));
+                // Phase 2 traffic channels are scrambled with WACN, system
+                // and the NAC: hand the seed to every receiver in the
+                // process, as the phase 1 control channel does.
+                if let Some(nac) = self.nac {
+                    declab_pmr::p25p2::receiver::remember_seed(scramble::seed(wacn, system, nac));
+                }
+            }
+            Tsbk::RfssStatus { system, rfss, site, band, channel } => {
+                self.system_id = Some(system);
+                self.rfss = Some(rfss);
+                self.site = Some(site);
+                self.control_channel = Some((band, channel));
+            }
+            _ => {}
+        }
+        let text = match t {
+            Tsbk::RfssStatus { system, rfss, site, band, channel } => {
+                let sys = format!(
+                    "system {system:03X} RFSS {rfss} site {site}, control channel {}",
+                    self.channel(band, channel)
+                );
+                if self.system_text.as_deref() != Some(&sys) {
+                    out.log(format!("system: {sys}"));
+                    self.system_text = Some(sys);
+                }
+                return;
+            }
+            t => t.to_string(),
+        };
+        let grant = matches!(t, Tsbk::GroupGrant { .. } | Tsbk::UnitGrant { .. });
+        if !grant {
+            if self.last_tsbk.contains(&t) {
+                return;
+            }
+            let same = |a: &Tsbk| std::mem::discriminant(a) == std::mem::discriminant(&t);
+            self.last_tsbk.retain(|a| !same(a));
+            self.last_tsbk.push(t);
+        }
+        self.note("CC".into(), text, out);
+    }
+
     fn take_events(&mut self, out: &mut Sink) {
         for e in std::mem::take(&mut self.events) {
             match e {
@@ -306,6 +551,7 @@ impl P25p2 {
                 Event::Scrambling { wacn, system, nac } => out.log(format!(
                     "scrambling found: WACN {wacn:05X}, system {system:03X}, NAC {nac:03X}"
                 )),
+                Event::Lcch { nac, pdu } => self.lcch(nac, pdu, out),
             }
         }
         for ch in 0..2u8 {
@@ -326,6 +572,25 @@ impl P25p2 {
             (true, true) => Lock::Locked,
             (true, false) => Lock::Synced,
         };
+        // A control channel's status, sent only while it is locked (or when
+        // it just unlocked): an unlocked mode must not mint a system from
+        // the channel frequency alone.
+        let cc = st.locked && st.lcch > 0;
+        let had = self.last_status.as_ref().is_some_and(|s| s.locked);
+        if cc || had {
+            let status = TrunkStatus {
+                identity: self.identity(),
+                locked: cc,
+                control_hz: self.control_hz,
+                since_s: self.now_s,
+                quality: Some(st.sync_quality.clamp(0.0, 1.0)),
+                control_frames: st.timeslots,
+            };
+            if self.last_status.as_ref() != Some(&status) {
+                self.last_status = Some(status.clone());
+                out.trunk.status = Some(status);
+            }
+        }
         if let Some(tap) = self.rx.tap_mut() {
             self.sym_hist.extend(tap.drain(..));
         }
@@ -349,8 +614,10 @@ impl P25p2 {
                 .filter_map(|(i, c)| c.as_ref().map(|c| format!("{} {}", slot_name(i as u8), c.short())))
                 .collect::<Vec<_>>()
                 .join(" · ")
-        } else if st.locked && st.lcch > 0 && st.acch_ok == 0 {
-            "TDMA control channel".into()
+        } else if st.locked && st.lcch > 0 {
+            "P25 phase 2 control channel".into()
+        } else if st.locked && st.acch_ok == 0 {
+            "TDMA traffic channel".into()
         } else if st.locked {
             "traffic channel".into()
         } else {
@@ -386,6 +653,7 @@ impl P25p2 {
                 ),
                 pair("SNR gate", format!("{:.0} dB ({} turned away)", self.rx.snr_gate_db, st.gated)),
                 pair("spoken", format!("{} frames", self.frames_out)),
+                pair("LCCH", format!("{} ({} good)", st.lcch, st.lcch_ok)),
             ],
             text: self.recent.iter().cloned().collect(),
         });
@@ -420,6 +688,20 @@ impl Decoder for P25p2 {
     fn process(&mut self, block: &Block<'_>, out: &mut Sink) {
         self.rx.process(block.iq, &mut self.events);
         self.now_s = (block.first_sample + block.iq.len() as u64) as f64 / block.tuning.sample_rate;
+        self.control_hz = block.tuning.center_hz;
+        if let Some(c) = self.freq_correction()
+            && self.logged_correction != Some(c)
+            && c.abs() > 500.0
+        {
+            self.note(
+                "CC".into(),
+                format!(
+                    "frequency error {c:+.0} Hz (control channel measured off its band-plan spot), grants corrected"
+                ),
+                out,
+            );
+            self.logged_correction = Some(c);
+        }
         self.take_events(out);
         self.since_report += block.iq.len();
         if self.since_report as f64 >= block.tuning.sample_rate / 10.0 {
@@ -435,6 +717,17 @@ impl Decoder for P25p2 {
         self.calls = [None, None];
         self.playing = None;
         self.sym_hist.clear();
+        self.bands.clear();
+        self.wacn = None;
+        self.system_id = None;
+        self.rfss = None;
+        self.site = None;
+        self.nac = None;
+        self.last_status = None;
+        self.last_tsbk.clear();
+        self.system_text = None;
+        self.control_channel = None;
+        self.logged_correction = None;
     }
 }
 
@@ -476,5 +769,73 @@ mod tests {
     fn seeds_parse() {
         assert_eq!(parse_seed("BEE00-3A1-293"), Some(scramble::seed(0xBEE00, 0x3A1, 0x293)));
         assert_eq!(parse_seed("nope"), None);
+    }
+
+    /// An abbreviated LCCH message from a TSBK: the opcode's low six bits
+    /// with the top bits 01, then the TSBK's eight data bytes.
+    fn abbrev(t: &Tsbk) -> MacMsg {
+        let b = t.to_bytes();
+        let mut m = vec![0x40 | (b[0] & 0x3f)];
+        m.extend_from_slice(&b[2..10]);
+        MacMsg::Other { op: m[0], bytes: m }
+    }
+
+    #[test]
+    fn reads_a_phase_2_control_channel() {
+        use declab_api::Tuning;
+        use declab_pmr::p25p2::sim::{self, Burst};
+        let iden = Tsbk::Iden {
+            id: 1,
+            band: Band { base_hz: 851_006_250.0, spacing_hz: 6250.0, slots: 2 },
+        };
+        let net = Tsbk::NetStatus { wacn: 0xBEE00, system: 0x3A1, band: 1, channel: 0 };
+        let rfss = Tsbk::RfssStatus { system: 0x3A1, rfss: 2, site: 3, band: 1, channel: 0 };
+        let grant = Tsbk::GroupGrant {
+            opts: declab_pmr::p25::ServiceOptions(0),
+            band: 1,
+            channel: 0x10,
+            group: 101,
+            source: 77,
+        };
+        let (net, rfss, iden, grant) = (net, rfss, iden, grant);
+        let mut site = sim::Site::new(0);
+        for _ in 0..3 {
+            for pdu in [&net, &rfss, &iden, &grant] {
+                let pdu = MacPdu {
+                    op: MacOp::Signal,
+                    ptt: None,
+                    messages: vec![abbrev(pdu)],
+                };
+                for _ in 0..3 {
+                    site.push(&Burst::Lcch(pdu.clone(), 0x293));
+                }
+            }
+        }
+        let mut iq = sim::modulate(&site.dibits, RATE, 0.1);
+        sim::add_noise(&mut iq, RATE, 20.0, -200.0, 5);
+        let mut d = Factory.create();
+        let tuning = Tuning { center_hz: 851_406_250.0, sample_rate: RATE, generation: 0 };
+        let (mut log, mut grants, mut signals) = (Vec::new(), Vec::new(), Vec::new());
+        let mut status = Vec::new();
+        for (n, chunk) in iq.chunks(2_400).enumerate() {
+            let mut sink = Sink::default();
+            let block = Block { iq: chunk, tuning, first_sample: n as u64 * 2_400, dropped_before: 0, live: false };
+            d.process(&block, &mut sink);
+            log.append(&mut sink.log);
+            grants.append(&mut sink.trunk.grants);
+            signals.append(&mut sink.trunk.signals);
+            status.extend(sink.trunk.status);
+        }
+        assert!(
+            grants.iter().any(|g| g.group == Some(101) && g.source == Some(77) && g.channel.hz.is_some()),
+            "{grants:#?}"
+        );
+        assert!(
+            status.iter().any(|s| s.locked && s.identity.wacn == Some(0xBEE00) && s.identity.nac == Some(0x293)),
+            "{status:#?}"
+        );
+        assert!(log.iter().any(|l| l.contains("system 3A1 RFSS 2 site 3")), "{log:#?}");
+        assert!(log.iter().any(|l| l.contains("grant TG 101 ← 77")), "{log:#?}");
+        assert!(!signals.is_empty());
     }
 }

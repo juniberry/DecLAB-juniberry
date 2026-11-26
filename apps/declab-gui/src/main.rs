@@ -718,7 +718,7 @@ impl App {
             settings_page: None,
             // (`--settings` opens on the running decoder's page: set in `new`.)
             chan_hz,
-            bandwidth_hz: 0.0,
+            bandwidth_hz: freq_display::BW_DEFAULT_HZ,
             selected_service: None,
             slide: None,
             volume: prefs::num(&p, "volume").unwrap_or(0.8),
@@ -2443,6 +2443,17 @@ impl App {
             let (min, max) = if above && lo > 0.0 { ((lo - 6e9).max(0.0), lo) } else { (lo, 6e9 + lo) };
             if freq_display::show(ui, &mut hz, min, max, 40.0) {
                 self.tune_channel(lnb::tuned(lo, hz, above));
+            }
+            ui.add_space(12.0);
+            ui.label(RichText::new("bw").color(Color32::GRAY));
+            let mut bw_khz = self.bandwidth_hz / 1e3;
+            if freq_display::bandwidth(ui, &mut bw_khz, 0.5, freq_display::BW_MAX_HZ / 1e3, 40.0) {
+                self.bandwidth_hz =
+                    (bw_khz * 1e3).clamp(500.0, freq_display::BW_MAX_HZ.min(self.rate().max(500.0)));
+                if let Some(h) = &self.host {
+                    h.set_channel_at(self.chan_hz, self.bandwidth_hz);
+                }
+                self.save_prefs();
             }
             ui.add_space(14.0);
             ui.vertical(|ui| {

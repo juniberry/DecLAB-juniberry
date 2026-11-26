@@ -111,6 +111,25 @@ the system's traffic channels' scrambling. The card's headline becomes
 "P25 phase 2 control channel". Test: `reads_a_phase_2_control_channel`
 (simulator: IDEN + NET_STATUS + RFSS_STATUS + grant LCCH bursts).
 
+**Frequency-error correction** — done (2026-11-25, from a real capture
+`captures/declab_411.975MHz_10Msps.cs8`, WACN BEE00 sys 1AC NAC 1A1: a
+phase 1 CC on 410.2075, phase 2 traffic on 413.58/410.33/411.16): the
+control channel's band/channel number (NET_STATUS/RFSS_STATUS) versus
+where the decoder measures it gives the radio's tuning error (−5.6 kHz
+here), and every grant's band-plan frequency is corrected by it
+(`freq_correction` in the P25 and p25p2 adapters). Before this, a radio
+with a few kHz of error opened followers that never locked — no audio.
+Test: `grants_are_corrected_for_the_tuners_frequency_error`.
+
+**P25 acquisition confirmation** — done (2026-11-25): an acquiring
+frame's events are held until a second frame confirms at the declared
+spacing (`held` in the P25 receiver). Investigation conclusion worth
+keeping: the capture's 410.3319 MHz carrier, which logs repeating
+"private call" TDULCs at rho = 1.00 with the system's real NAC at NID
+distance 0, is a real idle/hangtime phase 1 carrier of a mixed-phase
+system — NOT a phase 2 misread. A modulation-level rejection (the
+H-DQPSK idea) was explored and correctly abandoned.
+
 **OTA aliases (M6), deferred pending reference documentation** (decided
 2026-11-25): all four protocols will get aliases, but each is blocked on
 documentation the user will collect:
@@ -138,13 +157,6 @@ documentation the user will collect:
 Not built (the simplified M2 UX): the separate Live, Sites and Rules tabs
 from section 4.3 — follow rules and the band plan are edited in the system
 header instead, and there is no per-call Live view.
-- **Frequency-error correction** — done (2026-11-25, found on a real
-  capture): the control channel's band/channel number versus where the
-  decoder measures it gives the radio's tuning error, and every grant's
-  band-plan frequency is corrected by it. Before this, a radio with a few
-  kHz of error opened followers that never locked (no audio); see
-  `freq_correction` in the P25 and phase 2 adapters,
-  `docs/DESIGN.md` §36.
 
 ## 1. Goal
 

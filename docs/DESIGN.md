@@ -1586,5 +1586,16 @@ protocol-agnostic trunk store and a rules-driven follow controller.
   change). The control identity's `control_hz` is likewise the measured
   frequency. Test: `grants_are_corrected_for_the_tuners_frequency_error`.
 - **CLI** — `declab run <decoder> --trunk` prints trunk reports headless.
-- **Tests** — `declab-trunk` 21, `declab-decoders` 41, `declab-engine` 3,
-  `declab-gui` 46. Remaining: NXDN CAC, DMR/OTA aliases.
+- **Acquisition confirmation** (2026-11-25): one frame that fits a NID
+  is not evidence a carrier is phase 1 (every NAC is tried on
+  acquisition; a TDU has no coded payload to check). An acquiring
+  frame's events are held until a second frame decodes at the declared
+  spacing, dropped when it misses or is rejected (`held` in the P25
+  receiver). Investigation note: the capture's 410.3319 MHz carrier
+  that logs repeating "private call" TDULCs at rho = 1.00 is a *real*
+  idle/hangtime phase 1 carrier of a mixed-phase system, not a phase 2
+  misread — do not "fix" that decode.
+- **Tests** — `declab-trunk` 21, `declab-decoders` 42, `declab-engine` 3,
+  `declab-gui` 47. Remaining: NXDN CAC (M4), P25 Motorola talker alias
+  and DMR talker alias (M6; the P25 reference is collected in
+  `docs/references/motorola-talker-alias.md`), user documentation.

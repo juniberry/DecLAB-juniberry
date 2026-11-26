@@ -27,8 +27,9 @@
 //! as SDRTrunk and DSD-FME do; full-rate (EFR) voice has no open decoder
 //! (DSD-FME: "never observed") and is not decoded.
 //!
-//! Not yet: the control channel (RCCH: frames are recognised but their CAC
-//! is not decoded) and the data channel's UDCH/FACCH2.
+//! Not yet: the data channel's UDCH/FACCH2. The control channel's CAC (Type
+//! C trunking: SRV_INFO, SITE_INFO, CCH_INFO, ADJ_SITE_INFO, VCALL_ASSGN and
+//! friends) decodes as one 155-bit message over the RCCH's 300-bit CAC
 
 pub mod receiver;
 pub mod sim;
@@ -38,6 +39,114 @@ use std::fmt;
 use crate::conv;
 
 pub use receiver::{Event, Receiver, Stats};
+
+/// The CRC-16 of the CAC message (DSD-FME's `crc16cac`: poly x¹²+x⁵+1 in a
+/// 17-bit register started at 0xC3EE, the field appended to the message, the
+/// check expecting the inverted sum). The return value is the field to
+/// append: appending it makes the whole-message check come out inverted-all-
+/// ones, which the checker reads as zero.
+fn crc16_cac_field(bits: &[u8]) -> u32 {
+    const POLY: u32 = (1 << 12) | (1 << 5) | 1;
+    let mut r = 0xC3EEu32;
+    let step = |r: &mut u32, b: u8| {
+        *r = ((*r << 1) | u32::from(b)) & 0x1_FFFF;
+        if *r & 0x1_0000 != 0 {
+            *r = (*r & 0xFFFF) ^ POLY;
+        }
+    };
+    for &b in bits {
+        step(&mut r, b);
+    }
+    // Sixteen more zero bits: what remains is what the field must undo.
+    for _ in 0..16 {
+        step(&mut r, 0);
+    }
+    (r ^ 0xFFFF) & 0xFFFF
+}
+
+/// A CAC (control channel) message: the 147 bits after the SR field, kept
+/// packed so its fields can be read and written by position.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacMsg(pub Vec<u8>);
+
+impl Default for CacMsg {
+    fn default() -> Self {
+        CacMsg(vec![0u8; 19])
+    }
+}
+
+impl CacMsg {
+    pub fn bits(&self) -> Vec<u8> {
+        (0..147).map(|i| (self.0[i / 8] >> (7 - i % 8)) & 1).collect()
+    }
+
+    pub fn from_bits(bits: &[u8]) -> CacMsg {
+        let mut m = CacMsg::default();
+        for (i, &b) in bits.iter().take(147).enumerate() {
+            if b & 1 == 1 {
+                m.0[i / 8] |= 1 << (7 - i % 8);
+            }
+        }
+        m
+    }
+
+    /// The field at `at`, `n` bits wide, MSB first.
+    pub fn get(&self, at: usize, n: usize) -> u32 {
+        (0..n).fold(0u32, |v, i| (v << 1) | u32::from(self.bit(at + i)))
+    }
+
+    pub fn put(&mut self, at: usize, n: usize, v: u32) {
+        for i in 0..n {
+            let b = ((v >> (n - 1 - i)) & 1) == 1;
+            self.set(at + i, b);
+        }
+    }
+    fn bit(&self, i: usize) -> u8 {
+        (self.0[i / 8] >> (7 - i % 8)) & 1
+    }
+
+    fn set(&mut self, i: usize, b: bool) {
+        if b {
+            self.0[i / 8] |= 1 << (7 - i % 8);
+        } else {
+            self.0[i / 8] &= !(1 << (7 - i % 8));
+        }
+    }
+
+    /// The message type (the low 6 bits of the first byte; the top two are
+    /// flags, zero on Type C messages).
+    pub fn kind(&self) -> u8 {
+        self.get(2, 6) as u8
+    }
+
+    /// Where a location id points: (category, system code, site code). The
+    /// category's high bits decide the field widths (NXDN TS 1-A 6.5.2): a
+    /// global id carries a 10-bit system and 10-bit site, a regional one 14
+    /// and 8, a local one 17 and 5.
+    pub fn parse_location(loc: u32) -> Option<(u8, u32, u32)> {
+        if loc == 0 {
+            return None;
+        }
+        match loc >> 22 {
+            0 => Some((0, (loc & 0x3F_FFFF) >> 12, loc & 0x3FF)),
+            1 => Some((1, (loc & 0x3F_FFFF) >> 5, loc & 0x1F)),
+            2 => Some((2, (loc & 0x3F_FFFF) >> 8, loc & 0xFF)),
+            _ => None,
+        }
+    }
+
+    /// Where the id at `at` points.
+    pub fn location(&self, at: usize) -> Option<(u8, u32, u32)> {
+        CacMsg::parse_location(self.get(at, 24))
+    }
+}
+
+impl fmt::Display for CacMsg {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let hex: Vec<String> = self.0[..10].iter().map(|b| format!("{b:02x}")).collect();
+        write!(f, "CAC type {:#04x}: {}", self.kind(), hex.join(" "))
+    }
+}
 
 /// NXDN48 or NXDN96 (SDRTrunk `TransmissionMode`: 2400 baud ±1050 Hz,
 /// 4800 baud ±2400 Hz for the outer symbols).
@@ -332,6 +441,27 @@ pub fn facch1_decode(llr: &[f32]) -> Option<Vec<u8>> {
     channel_decode(llr, 80, 12, crc12, facch1_punctured, facch1_pos)
 }
 
+/// The CAC channel's interleave, 12 by 25.
+fn cac_pos(i: usize) -> usize {
+    (i % 12) * 25 + i / 12
+}
+
+/// Its puncturing, two of every fourteen (like FACCH2's).
+fn cac_punctured(i: usize) -> bool {
+    i % 14 == 3 || i % 14 == 11
+}
+
+/// A CAC message: 155 bits (the SR field and the message) plus a CRC-16 and
+/// a 4-bit tail into 350 coded, punctured and interleaved into 300.
+pub fn cac_encode(msg155: &[u8]) -> Vec<u8> {
+    channel_encode(msg155, 16, crc16_cac_field, cac_punctured, cac_pos, 300)
+}
+
+/// The inverse, from the 300 received LLRs.
+pub fn cac_decode(llr: &[f32]) -> Option<Vec<u8>> {
+    channel_decode(llr, 155, 16, crc16_cac_field, cac_punctured, cac_pos)
+}
+
 /// A layer 3 message (the first bytes of FACCH1's 10 or a SACCH
 /// superframe's 9), as MMDVMHost `CNXDNLayer3` reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -491,5 +621,53 @@ mod tests {
         let m = Message::vcall(1, 1234, 77, true);
         assert_eq!(m.call(), Some((1234, 77, true)));
         assert_eq!(m.to_string(), "group call TG 77 from 1234");
+    }
+
+    #[test]
+    fn cac_round_trip() {
+        let mut m = CacMsg::default();
+        m.put(2, 6, 0x19);
+        // A regional location id: 14-bit system, 8-bit site.
+        m.put(8, 24, (2 << 22) | (0x1234 << 8) | 5);
+        m.put(32, 16, 0x0301);
+        // The channel carries the SR field (structure 0, then a RAN) before
+        // the message.
+        let mut data = vec![0u8; 155];
+        data[2] = 3; // RAN 3
+        data[8..].copy_from_slice(&m.bits());
+        let tx = cac_encode(&data);
+        assert_eq!(tx.len(), 300);
+        let mut llr: Vec<f32> = tx
+            .iter()
+            .map(|&b| if b == 0 { 2.0 } else { -2.0 })
+            .collect();
+        for i in [5, 40, 99, 200] {
+            llr[i] = -llr[i];
+        }
+        let back = cac_decode(&llr).map(|b| CacMsg::from_bits(&b[8..]));
+        assert_eq!(back.as_ref(), Some(&m), "155 bits through a bad channel");
+        assert_eq!(m.kind(), 0x19);
+        assert_eq!(m.location(8), Some((2, 0x1234, 5)));
+    }
+
+    #[test]
+    fn cac_round_trip_global_and_local_location_ids() {
+        for (cat, sys, site) in [
+            (0u32, 0x123, 0x045),
+            (1, 0x1_2345, 0x12),
+            (2, 0x0234, 0x56),
+        ] {
+            let loc = match cat {
+                0 => (sys << 12) | site,
+                1 => (1 << 22) | (sys << 5) | site,
+                _ => (2 << 22) | (sys << 8) | site,
+            };
+            let mut m = CacMsg::default();
+            m.put(8, 24, loc);
+            let got = m.location(8).expect("a location id");
+            assert_eq!(got, (cat as u8, sys, site));
+        }
+        // A zero location id (not yet announced) is no identity.
+        assert_eq!(CacMsg::default().location(8), None);
     }
 }

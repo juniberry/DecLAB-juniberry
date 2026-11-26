@@ -15,8 +15,8 @@
 //! words.
 
 use super::{
-    ALPHA, FRAME_SYMBOLS, FSW, Lich, Message, Mode, Rfct, Steal, facch1_decode, layout,
-    sacch_decode, scrambler_bit,
+    ALPHA, CacMsg, FRAME_SYMBOLS, FSW, Lich, Message, Mode, Rfct, Steal, cac_decode, facch1_decode,
+    layout, sacch_decode, scrambler_bit,
 };
 use crate::dmr::ambe::{self, AmbeFrame};
 use crate::fsk4::{Detector, Fsk4Demod, Iq};
@@ -71,6 +71,10 @@ pub enum Event {
     Voice { frames: Vec<AmbeFrame> },
     /// A control channel frame (its CAC is not decoded yet).
     ControlChannel { lich: Lich },
+    /// The control channel's message (Type C: SRV_INFO, SITE_INFO,
+    /// CCH_INFO, ADJ_SITE_INFO, VCALL_ASSGN and friends), decoded whole
+    /// from the 300-bit CAC. `ran` is the frame's radio access number.
+    Cac { ran: u8, msg: CacMsg },
 }
 
 /// One frame as the receiver saw it, for looking into a real channel
@@ -94,6 +98,8 @@ pub struct Stats {
     pub voice_bit_errors: u64,
     pub voice_bits: u64,
     pub crc_fail: u64,
+    /// Control channel messages that checked (Type C CAC).
+    pub cacs: u64,
     pub sync_quality: f32,
     pub sync_snr_db: f32,
     pub eye_snr_db: f32,
@@ -549,13 +555,28 @@ impl Receiver {
     /// flywheel expects one, and may be noise after the carrier went).
     fn payload(&mut self, lich: Lich, llr: &[f32], seen: bool) -> bool {
         if lich.rfct() == Rfct::Rcch {
-            // The control channel's CAC is not decoded yet: only the FSW and
-            // the LICH vouch for the frame. The LICH's one parity bit passes
-            // half of all noise, so a frame the flywheel guessed is not
-            // believed: a repeater's beacon (two frames every few seconds)
-            // was followed by "control channel" frames read from silence.
+            // The frame is vouched for by the FSW and the LICH only (the
+            // LICH's one parity bit passes half of all noise, so a frame
+            // the flywheel guessed is not believed: a repeater's beacon
+            // (two frames every few seconds) was followed by "control
+            // channel" frames read from silence).
             if !seen {
                 return false;
+            }
+            // LICH fct 0: the CAC, a whole message (SR, the fields and a
+            // CRC-16) over the first 300 bits after the LICH.
+            if lich.fct() == 0 {
+                match cac_decode(&llr[layout::SACCH..layout::SACCH + 300]) {
+                    Some(b) => {
+                        self.stats.cacs += 1;
+                        self.events.push(Event::Cac {
+                            // SR: structure 2 bits, then the RAN.
+                            ran: b[2..8].iter().fold(0, |v, &x| (v << 1) | x),
+                            msg: CacMsg::from_bits(&b[8..]),
+                        });
+                    }
+                    None => self.stats.crc_fail += 1,
+                }
             }
             self.events.push(Event::ControlChannel { lich });
             return true;

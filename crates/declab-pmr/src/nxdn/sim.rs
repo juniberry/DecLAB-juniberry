@@ -4,7 +4,7 @@
 //! scrambled), then 4FSK.
 
 use super::{
-    ALPHA, FSW, Lich, Message, Mode, Rfct, Steal, facch1_encode, layout, sacch_encode,
+    ALPHA, FSW, Lich, Message, Mode, Rfct, Steal, cac_encode, facch1_encode, layout, sacch_encode,
     scrambler_bit,
 };
 use crate::dmr::ambe;
@@ -15,6 +15,51 @@ pub enum Payload<'a> {
     Voice(&'a [[u8; 49]; 4]),
     /// The same message in both FACCH1 halves.
     Facch(&'a Message),
+    /// Nothing (control channel frames end after the CAC's 300 bits).
+    Empty,
+}
+
+/// One 384-bit frame carrying a CAC message: the SR field (structure 0,
+/// `ran`), then the 300-bit coded CAC.
+pub fn frame_cac(lich: Lich, ran: u8, msg: &super::CacMsg) -> Vec<u8> {
+    let mut f = vec![0u8; super::FRAME_BITS];
+    for (i, b) in f[..20].iter_mut().enumerate() {
+        *b = ((FSW >> (19 - i)) & 1) as u8;
+    }
+    for i in 0..8 {
+        f[layout::LICH + 2 * i] = (lich.0 >> (7 - i)) & 1;
+        f[layout::LICH + 2 * i + 1] = 1;
+    }
+    let mut data = vec![0u8; 155];
+    // SR: structure 0 (a whole message a frame), then the RAN.
+    data[1] = (ran >> 4) & 0xf;
+    data[2] = ran & 0xf;
+    let bits = msg.bits();
+    data[8..155].copy_from_slice(&bits);
+    f[layout::SACCH..layout::SACCH + 300].copy_from_slice(&cac_encode(&data));
+    for (i, b) in f.iter_mut().enumerate() {
+        *b ^= scrambler_bit(i);
+    }
+    f
+}
+
+impl Payload<'_> {
+    fn write(&self, f: &mut [u8]) {
+        match self {
+            Payload::Voice(frames) => {
+                for (k, d) in frames.iter().enumerate() {
+                    let at = layout::PAYLOAD + k * layout::VCH_BITS;
+                    f[at..at + 72].copy_from_slice(&ambe::encode(d));
+                }
+            }
+            Payload::Facch(m) => {
+                let coded = facch1_encode(&bits_of(&m.0, 80));
+                f[layout::PAYLOAD..layout::PAYLOAD + 144].copy_from_slice(&coded);
+                f[layout::PAYLOAD + 144..].copy_from_slice(&coded);
+            }
+            Payload::Empty => {}
+        }
+    }
 }
 
 /// The 26 SACCH bits: structure (2), RAN (6), 18 message bits.
@@ -41,19 +86,7 @@ pub fn frame(lich: Lich, sacch26: &[u8], payload: Payload<'_>) -> Vec<u8> {
         f[layout::LICH + 2 * i + 1] = 1;
     }
     f[layout::SACCH..layout::PAYLOAD].copy_from_slice(&sacch_encode(sacch26));
-    match payload {
-        Payload::Voice(frames) => {
-            for (k, d) in frames.iter().enumerate() {
-                let at = layout::PAYLOAD + k * layout::VCH_BITS;
-                f[at..at + 72].copy_from_slice(&ambe::encode(d));
-            }
-        }
-        Payload::Facch(m) => {
-            let coded = facch1_encode(&bits_of(&m.0, 80));
-            f[layout::PAYLOAD..layout::PAYLOAD + 144].copy_from_slice(&coded);
-            f[layout::PAYLOAD + 144..].copy_from_slice(&coded);
-        }
-    }
+    payload.write(&mut f);
     for (i, b) in f.iter_mut().enumerate() {
         *b ^= scrambler_bit(i);
     }

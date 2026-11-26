@@ -1,10 +1,10 @@
 # Trunk tracking: implementation plan
 
-Status: **mostly landed** (2026-11-25) — M0/M1/M2 (full UX), M3 (DMR), M5
-(TETRA) and M2.5 (P25 phase 2 LCCH) are done; recording, CSV and a CLI
-`--trunk` are in. `docs/DESIGN.md` has a short section. Remaining: NXDN CAC,
-OTA aliases (deferred on reference documentation, see the note under
-"Remaining").
+Status: **mostly landed** (2026-11-25) — M0/M1/M2 (full UX), M3 (DMR), M4
+(NXDN Type C), M5 (TETRA) and M2.5 (P25 phase 2 LCCH) are done; recording,
+CSV and a CLI `--trunk` are in. `docs/DESIGN.md` has a short section.
+Remaining: OTA aliases (deferred on reference documentation, see the note
+under "Remaining").
 
 Decisions confirmed by the user:
 
@@ -73,8 +73,9 @@ Decisions confirmed by the user:
   with tests.
 - **Tests** — `declab-trunk` (21): store ingest, key, rules, persistence,
   controller, multi-protocol isolation, history dedup, CSV round-trip,
-  band plan, signalling log, channel map. `declab-decoders` (40): P25 grant,
-  TETRA status/grant/focus, DMR grant/Chan_Freq, voice-adapter merge.
+  band plan, signalling log, channel map. `declab-decoders` (41): P25 grant,
+  TETRA status/grant/focus, DMR grant/Chan_Freq, NXDN CAC status/grant,
+  voice-adapter merge.
   `declab-engine` (3): trunk queue end-to-end. `declab-gui` (46).
 - **Lifecycle/UI** — no popup on new-system discovery (the `announced` flag
   is kept for the store but nothing is shown); `stop()` clears the follow
@@ -95,7 +96,80 @@ Decisions confirmed by the user:
   grants, aliases and control-channel signalling) as it arrives, for headless
   control-channel monitoring.
 
-Remaining: M4 NXDN CAC, M6 polish (OTA aliases).
+Remaining: M6 polish (OTA aliases).
+
+**M4 (NXDN Type C CAC)** — done (2026-11-25). The RCCH frame's CAC (LICH
+fct 0, 300 bits after the LICH) decodes whole: 155 bits (SR + a 147-bit
+message), CRC-16 (poly 0x1021, 17-bit register started 0xC3EE, appended
+field; layouts after DSD-FME, which interoperates with real Type C
+systems), the 12×25 interleave, two of fourteen punctured. `CacMsg` keeps
+the message packed so fields are read and written by position. The NXDN
+adapter converts: SRV_INFO's location id gives the system/site (global
+10+10, regional 14+8, local 17+5 bits, RAN = site % 64); SITE_INFO's
+channel access information is the band plan (RCN 1: direct frequency
+assignment, base 100/330/400/750 MHz, step 1.25/3.125 kHz), which turns
+VCALL_ASSGN/DCALL_ASSGN grants' OFN into Hz (calibrated where CCH_INFO
+names the control channel's own OFN: the measured error, like P25's);
+CCH_INFO and ADJ_SITE_INFO fill the Sites tab; the status goes out while
+CACs still come and no conventional call is decoded. Channel-number
+systems keep the raw number as their `lpcn`, which the trunk store's band
+plan resolves, as DMR's LPCNs do. Tests: `cac_round_trip` (pmr, CRC and location ids),
+`decodes_a_type_c_control_channel` (decoders, SRV_INFO + SITE_INFO +
+VCALL_ASSGN through the receiver over the air); simulator `nxdn_trunk_make`
+(CAC control channel plus a granted conventional call on the traffic
+carrier). Not decoded: Type D/IDAS SCCH (its own OSM format) and NXDN96
+full-rate voice. A real Type C capture exists —
+`captures/NXDN_422.213MHz_10Msps.cs8`, a live 422.213 MHz Type C system —
+but the CAC message layouts have not been checked against it yet (the CRC
+scheme in particular comes from one open implementation). First task for
+the next agent: decode it (`declab-gui captures/NXDN_422.213MHz_10Msps.cs8
+--rate 10000000 --freq 422.213M --chan 422.213M`, or the `nxdn_file`
+example at 24 kS/s after decimating) and confirm SRV_INFO/SITE_INFO/
+CCH_INFO/VCALL_ASSGN come out with plausible values, CRCs passing, before
+trusting the air-path layouts. On that same system live (2026-11-25):
+channel-number grants reach the trunk store as `lpcn`; the follow works
+once the system's band plan (base + step) is entered in the workspace
+header — following after the band-plan entry has **not** been confirmed on
+the air yet.
+
+**Phantom systems on foreign carriers** — fixed (2026-11-25, seen live: a
+user on an NXDN control channel had a DMR Tier III system "locked" too).
+The voice adapter ran every mode's decoder for detection and merged all of
+their trunk reports; on a signal that is not theirs they read nonsense
+whose CRC sometimes passes (NXDN bursts look like DMR sync now and then).
+Trunk reports and the follow path now come only from the mode on the air,
+a mode switch unlocks the system the old mode had reported, and a Tier III
+status needs three CSBKs, so a stray one cannot mint a system. Test:
+`a_nxdn_control_channel_reports_nxdn_only`.
+
+## For the next agent
+
+Everything up to here is done and tested in simulation; the open items, in
+the order that pays:
+
+1. **Verify the NXDN Type C air path on the real capture**
+   (`captures/NXDN_422.213MHz_10Msps.cs8`). The CAC channel coder (CRC-16
+   started 0xC3EE, 155-bit message, 12×25 interleave) and the field
+   layouts come from DSD-FME and pass a round-trip test, but no real
+   frame has confirmed them. If CAC CRCs fail on the air, suspect the CRC
+   scheme or the message length first; the receiver logs `CRC fails` and
+   `CAC messages` on the card. Then confirm a follow: enter the band plan
+   in the workspace header and watch a follower open on a grant.
+2. **Type D/IDAS (SCCH)** if a real system needs it: the OSM/ISM 24-bit
+   message format (DSD-FME's `NXDN_decode_scch`, area/repeater/id layout,
+   busy-repeater grants) is a separate decoder from the CAC.
+3. **M6 OTA aliases** — P25 Motorola: the reference is collected in
+   `docs/references/motorola-talker-alias.md`; the TSBK 0x15 block bit
+   layout still needs fetching from GopherTrunk's `tsbk_vendor.go`. DMR:
+   check the talker-alias PDU layout against SDRTrunk/DSD-FME and a
+   capture before implementing. NXDN/TETRA have no standard alias.
+4. Simulators for every change: extend `nxdn_trunk_make` / `sim::frame_cac`
+   first, then the adapter, then the test. `cargo test --workspace` is
+   green; keep it so.
+
+Known limits (documented above, not bugs): NXDN96 full-rate voice, NXDN
+data calls (DCALL bodies), the Type C "Short CAC" SCCH on an RCCH frame,
+and the phase 2 IECI.
 
 **M2.5 (P25 phase 2 LCCH)** — done (2026-11-25). The LCCH burst (DUID 13,
 unscrambled; the scrambled DUID 4 is the IECI and stays undecoded, as OP25
@@ -231,7 +305,7 @@ calls may be listed and followed but voice is the priority.
 |---|---|---|---|
 | P25 P1/P2 | TSBKs parsed: grants, grant update, IDEN_UPDATE, RFSS status, NET_STATUS_BCAST, adjacent site (`crates/declab-pmr/src/p25/mod.rs:296`). `Follow` is emitted from iden-band mapping in `declab-decoders/src/p25.rs:242`. | band + channel, talkgroup, source, encryption options, NAC, WACN/system/RFSS/site. | No unit/group affiliation, registration, emergency, service-option decode, talker alias; system identity is a log string only. |
 | DMR Tier III | CSBK grants parsed with kind, LPCN, slot, emergency, target/source (`declab-pmr/src/dmr/pdu.rs:351`); C_ALOHA/C_BCAST/C_CLEAR and short LC too. | SysCode (model, network, site), LPCN, slot, source, target, emergency, encryption bit in the grant kind? | Adapter only logs CSBKs and never emits `Follow`. No LPCN to Hz band plan (`Chan_Freq` announcement is not decoded). No grant-update/CSBK variants beyond table B.1. |
-| NXDN48/96 | Control frames are detected but CAC is explicitly **not decoded** (`declab-decoders/src/nxdn.rs:7`); site/lock state only. | Conventional calls: group and source. No trunk grants. | CAC (VCALL/DCALL/CC_*), system/site identity, channel-to-frequency band plan. This is the largest protocol gap. |
+| NXDN48/96 | RCCH frames' CAC decoded: SRV_INFO, SITE_INFO, CCH_INFO, ADJ_SITE_INFO and VCALL_ASSGN/DCALL_ASSGN into grants. Status and grants emit (`declab-decoders/src/nxdn.rs`). | location id (system/site), DFA band plan, group/private grants, emergency. | Type D/IDAS SCCH; NXDN96 full-rate voice. |
 | TETRA | MAC/CMCE parses D-SETUP, D-CONNECT, D-TX GRANTED, releases, status, SDS, D-NWRK-BROADCAST (`declab-pmr/src/tetra/mac.rs:678`). | call id, calling party, group/private service, priority, grant number (timeslot/usage), encryption, neighbour cells (MCC/MNC/colour code/LA/main carrier). | No `Follow` at all. TETRA traffic is normally another timeslot on the **same carrier**, so the VFO-per-frequency follow model does not fit it. |
 
 ### 2.5 Tests and simulators
@@ -665,7 +739,7 @@ stable fields known:
 |---|---|---|---|
 | P25 | `p25-<wacn:05X>-<sys:04X>` | RFSS, site, NAC, control Hz | `p25-nac-<nac:03X>-<khz>` or `p25-cc-<khz>` |
 | DMR Tier III | `dmr-<net>-<site>` from SysCode; network is the system | site, colour code, LPCN plan | `dmr-cc-<khz>-<cc>` |
-| NXDN | `nxdn-<system>-<site>` once CAC is decoded | site, colour/ran | `nxdn-cc-<khz>` |
+| NXDN | `nxdn-<system>` once CAC is decoded (as `key.rs` derives it) | site, RAN | `nxdn-cc-<khz>` |
 | TETRA | `tetra-<mcc>-<mnc>` | colour code, LA, main carrier | `tetra-cc-<khz>-<cc>` |
 
 Migration rules:

@@ -161,7 +161,7 @@ DecLAB is GPL-3.0-or-later, so DAB+ uses libxaac (§20).
 | M5 | DVB-RCS2/TDMA return burst analyser | DecSAT's inroute captures decode |
 | M6 | Release: CI, portable exe, README | v0.1.0 |
 | V1 | RTL-SDR source; DMR Tier I/II/III + packet data + LRRP (`declab-pmr`, `dmr` plug-in), weak-signal receiver | ✅ 2026-10-29 in simulation only: no real DMR capture yet. AMBE+2 vocoder (port of mbelib) plays 2026-10-29 |
-| V2 | NXDN48 conventional voice (`nxdn` plug-in), SNR gate in DMR and NXDN | ✅ 2026-10-29 in simulation only; NXDN trunking (CAC), data calls and NXDN96 not yet |
+| V2 | NXDN48 conventional voice (`nxdn` plug-in), SNR gate in DMR and NXDN | ✅ 2026-10-29 in simulation only; Type C trunking CAC added 2026-11-25 (§36); data calls and NXDN96 full-rate voice not yet |
 | V2b | One "Digital voice" decoder detecting DMR, NXDN48 and NXDN96; NXDN96 | ✅ 2026-10-29 in simulation only; NXDN96 voice is half-rate (EHR) only |
 | V3 | P25 phase 1 in Digital voice: conventional calls (HDU, LDU1/2, TDU, TDULC), control channel TSBKs, IMBE vocoder (port of mbelib) | ✅ 2026-10-29 in simulation only; phase 2 (TDMA) added 2026-11-08 (§33); encrypted voice not decoded |
 | V4 | TETRA downlink in Digital voice: cell, calls, status, SDS; π/4-DQPSK coherent receiver; ACELP speech (`third_party/tetra-acelp`) | ✅ 2026-10-30 in simulation only; π/8-D8PSK, QAM and the uplink not decoded |
@@ -1559,8 +1559,28 @@ protocol-agnostic trunk store and a rules-driven follow controller.
   DMR Tier III grants plus `Chan_Freq` (C_BCAST announcement 5 and its MBC
   continuation) into a per-channel LPCN→frequency map, with a manual
   base+step fallback; TETRA status and same-carrier grants, followed by
-  `FocusCall` (which mutes every timeslot but the focused call). NXDN CAC is
-  not decoded yet.
+  `FocusCall` (which mutes every timeslot but the focused call). NXDN Type C
+  (2026-11-25): the RCCH frame's CAC (LICH fct 0, 300 bits after the LICH)
+  decodes whole — SR (structure + RAN), a 147-bit message and a CRC-16 (17-
+  bit register started 0xC3EE, field appended; layouts after DSD-FME) over
+  a 12×25 interleave — so SRV_INFO's location id names the system/site,
+  SITE_INFO's channel access information is the band plan (direct frequency
+  assignment: base 100/330/400/750 MHz, step 1.25/3.125 kHz), grants
+  (VCALL_ASSGN/DCALL_ASSGN) carry a channel the band plan turns into Hz,
+  and CCH_INFO/ADJ_SITE_INFO fill the Sites tab, and the band plan is
+  calibrated from the control channel's own OFN (the measured error, like
+  P25). Channel-number systems carry the raw number as their `lpcn`, which
+  the trunk store's band plan resolves, as DMR's LPCNs do; Type D/IDAS
+  SCCH is not decoded. A real Type C capture
+  (`captures/NXDN_422.213MHz_10Msps.cs8`) exists but has not confirmed
+  the air-path layouts yet — check SRV_INFO/SITE_INFO/CCH_INFO decode
+  with plausible values and CAC CRCs passing before trusting them
+  (TRUNK_TRACKING_PLAN.md "For the next agent" has the checklist).
+  Trunk reports come only from the mode the voice adapter has on the air
+  (the other decoders run for detection, and on a foreign carrier their
+  nonsense CRC-passes made phantom systems); a mode switch unlocks the
+  system the old mode had reported, and a Tier III status needs three
+  CSBKs (2026-11-25, seen live).
 - **Follow controller** (`App::trunk_follow`): per-system `FollowRules`
   (mode, private, encrypted, emergency, max, hang, preempt); a follower VFO
   opens on a grant, is evicted by priority, and closes after hang.
@@ -1595,7 +1615,8 @@ protocol-agnostic trunk store and a rules-driven follow controller.
   that logs repeating "private call" TDULCs at rho = 1.00 is a *real*
   idle/hangtime phase 1 carrier of a mixed-phase system, not a phase 2
   misread — do not "fix" that decode.
-- **Tests** — `declab-trunk` 21, `declab-decoders` 42, `declab-engine` 3,
-  `declab-gui` 47. Remaining: NXDN CAC (M4), P25 Motorola talker alias
-  and DMR talker alias (M6; the P25 reference is collected in
+- **Tests** — `declab-trunk` 21, `declab-decoders` 45, `declab-engine` 3,
+  `declab-gui` 47. Remaining: verifying the NXDN Type C air path on the
+  real capture (above), P25 Motorola talker alias and DMR talker
+  alias (M6; the P25 reference is collected in
   `docs/references/motorola-talker-alias.md`), user documentation.

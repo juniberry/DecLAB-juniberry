@@ -482,6 +482,10 @@ struct App {
     /// Grants the control channels are currently standing by, for the follow
     /// controller (pruned as their hang time passes).
     trunk_active: Vec<ActiveCall>,
+    /// The TETRA call currently focused on its control VFO: (decoder, call).
+    trunk_focus: Option<(usize, u32)>,
+    /// The control VFO being recorded for the focused TETRA call, if any.
+    trunk_record_vid: Option<declab_engine::VfoId>,
     /// ISM devices' tabs over the right-hand box.
     ism_tabs: ism_tabs::IsmTabs,
     /// The settings window's page: None for General, else a decoder.
@@ -697,6 +701,8 @@ impl App {
             trunk_dirty: false,
             trunk_save_due: None,
             trunk_active: Vec::new(),
+            trunk_focus: None,
+            trunk_record_vid: None,
             ism_tabs: ism_tabs::IsmTabs::opening_on(opts.ism_tab),
             settings_page: None,
             // (`--settings` opens on the running decoder's page: set in `new`.)
@@ -957,7 +963,7 @@ impl App {
     }
 
     /// Finish any open per-call recordings (called before the host goes away).
-    fn close_recordings(&self) {
+    fn close_recordings(&mut self) {
         if let Some(h) = &self.host {
             for s in &self.slots {
                 if s.follow.as_ref().is_some_and(|f| f.recording) {
@@ -967,6 +973,12 @@ impl App {
                 }
             }
         }
+        if let Some(vid) = self.trunk_record_vid.take() {
+            if let Some(h) = &self.host {
+                let _ = h.write_vfo_audio(vid, None);
+            }
+        }
+        self.trunk_focus = None;
     }
 
     /// Open and close follower VFOs from the active grants, honouring each
@@ -1025,6 +1037,16 @@ impl App {
                     && let Some(h) = &self.host
                 {
                     h.vfo_command(vid, declab_api::Command::Trunk(declab_api::TrunkCommand::FocusCall(Some(call_id))));
+                    // Record the control VFO's (focused) audio if asked for.
+                    if self.call_recorded(&call)
+                        && self.trunk_record_vid.map_or(true, |v| v != vid)
+                        && let Some(path) = self.trunk_record_path(&call)
+                    {
+                        if h.write_vfo_audio(vid, Some(path)).is_ok() {
+                            self.trunk_record_vid = Some(vid);
+                        }
+                    }
+                    self.trunk_focus = Some((call.dec, call_id));
                 }
                 continue;
             }
@@ -1111,6 +1133,25 @@ impl App {
                 let label = self.slots[i].follow.as_ref().map(|f| f.label.clone()).unwrap_or_default();
                 self.remove_slot(i);
                 self.follow_note(format!("{label}: over"));
+            }
+        }
+        // A focused TETRA call whose grants have stood down: release the focus
+        // and any recording on its control VFO.
+        if let Some((dec, call_id)) = self.trunk_focus {
+            let still = self
+                .trunk_active
+                .iter()
+                .any(|c| c.same_carrier && c.dec == dec && c.call == Some(call_id));
+            if !still {
+                if let (Some(h), Some(vid)) = (&self.host, self.slots.get(dec).and_then(|s| s.vid)) {
+                    h.vfo_command(vid, declab_api::Command::Trunk(declab_api::TrunkCommand::FocusCall(None)));
+                }
+                if let Some(vid) = self.trunk_record_vid.take() {
+                    if let Some(h) = &self.host {
+                        let _ = h.write_vfo_audio(vid, None);
+                    }
+                }
+                self.trunk_focus = None;
             }
         }
     }
@@ -3079,6 +3120,7 @@ impl eframe::App for App {
         // The trunk-tracking workspace, its own native window so it can move
         // independently of the main window.
         if self.trunk_page.open {
+            let now_s = self.stats.samples as f64 / self.stats.sample_rate.max(1.0);
             let mut close = false;
             let mut dirty = false;
             let mut close_requested = false;
@@ -3093,7 +3135,7 @@ impl eframe::App for App {
                 |ui, _class| {
                     close_requested = ui.ctx().input(|i| i.viewport().close_requested());
                     egui::CentralPanel::default().show(ui, |ui| {
-                        let r = self.trunk_page.show(ui, &mut self.trunk);
+                        let r = self.trunk_page.show(ui, &mut self.trunk, now_s);
                         close = r.0;
                         dirty = r.1;
                     });
@@ -3103,48 +3145,6 @@ impl eframe::App for App {
             if dirty {
                 self.trunk_dirty = true;
                 self.trunk_save_due.get_or_insert_with(|| Instant::now() + Duration::from_secs(2));
-            }
-        }
-
-        // Announce a newly discovered system, once (not in a screenshot run).
-        if self.saving
-            && let Some(key) = self.trunk.systems.iter().find(|(_, s)| !s.announced).map(|(k, _)| k.clone())
-        {
-            let name = self
-                .trunk
-                .systems
-                .get(&key)
-                .map(|s| s.system_name.clone())
-                .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| key.to_string());
-            let mut open_trunk = false;
-            let mut dismiss = false;
-            egui::Window::new("New trunking system")
-                .id(egui::Id::new("new_trunk_system_banner"))
-                .collapsible(false)
-                .resizable(false)
-                .show(&ctx, |ui| {
-                    ui.label(RichText::new("Control channel locked").strong());
-                    ui.label(RichText::new(name.clone()).color(Color32::WHITE));
-                    ui.horizontal(|ui| {
-                        if ui.button("Open trunk").clicked() {
-                            open_trunk = true;
-                        }
-                        if ui.button("Dismiss").clicked() {
-                            dismiss = true;
-                        }
-                    });
-                });
-            if open_trunk || dismiss {
-                if let Some(s) = self.trunk.systems.get_mut(&key) {
-                    s.announced = true;
-                }
-                self.trunk_dirty = true;
-                self.trunk_save_due.get_or_insert_with(|| Instant::now() + Duration::from_secs(1));
-            }
-            if open_trunk {
-                self.trunk_page.open = true;
-                self.trunk_page.selected = Some(key);
             }
         }
 

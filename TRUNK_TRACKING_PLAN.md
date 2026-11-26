@@ -49,8 +49,9 @@ Decisions confirmed by the user:
 - **M5 (TETRA)** — emission done, follow partial. TETRA emits `TrunkStatus`
   (protocol, MCC/MNC/colour/LA) and same-carrier grants from D-SETUP; data
   populates. Same-carrier grants are followed by sending `FocusCall` to the
-  control decoder (which marks the focused call in its heard list) instead of
-  opening a VFO. Per-call recording remains.
+  control decoder (which marks the focused call in its heard list and mutes
+  every other timeslot) instead of opening a VFO, and a followed/recorded call
+  is written to a WAV on the control VFO.
 - **M3 (DMR Tier III)** — emission done, follow partial. Grants
   (LPCN/slot, group/private, source, emergency) and control-channel status
   (SysCode net/site + colour code) emit. A manual per-system band plan
@@ -72,20 +73,23 @@ Decisions confirmed by the user:
   band plan, signalling log. `declab-decoders` (38): P25 grant,
   TETRA status/grant/focus, DMR grant, voice-adapter merge. `declab-engine`
   (3): trunk queue end-to-end. `declab-gui` (46).
-- **Lifecycle/UI** — banner on new-system discovery (remembered via
-  `announced`, suppressed in screenshots); `stop()` clears the follow
+- **Lifecycle/UI** — no popup on new-system discovery (the `announced` flag
+  is kept for the store but nothing is shown); `stop()` clears the follow
   controller's active grants; `on_exit` saves trunk records; the trunk
   workspace is a separate native viewport (`show_viewport_immediate`), so it
-  moves independently of the main window instead of floating inside it.
+  moves independently of the main window.
 - **Recording** — per-call WAV recording for followed talkgroups/radios.
   A `record` flag per record (with a ⏺ toggle in the tables, persisted), and
   the follow controller opens a 16-bit WAV (`Host::write_vfo_audio`) named
   `<config>/recordings/<system>-<id>-<epoch-ms>.wav` and finishes it on call
   end, retune, or exit. TETRA same-carrier recording (surfacing the focused
   call's audio) remains.
+- **CLI** — `declab run <decoder> --trunk` prints each trunk report (status,
+  grants, aliases and control-channel signalling) as it arrives, for headless
+  control-channel monitoring.
 
 Remaining: M2.5 P25 phase 2 LCCH, M3 DMR `Chan_Freq` discovery,
-M4 NXDN CAC, M5 TETRA per-call recording, M6 polish (OTA aliases, CLI).
+M4 NXDN CAC, M6 polish (OTA aliases).
 
 ## 1. Goal
 

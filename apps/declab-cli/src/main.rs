@@ -26,13 +26,15 @@
 //!
 //! `run` prints the decoder's lock and measurements once a second and plays
 //! any audio it makes. A file is decoded as fast as the decoder goes unless
-//! `--realtime` is given (which you want to listen to it).
+//! `--realtime` is given (which you want to listen to it). `--trunk` also
+//! prints each trunk report (status, grants, aliases and control-channel
+//! signalling) as it arrives, for headless control-channel monitoring.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
-use declab_api::{Block, Iq, Sink, Tuning};
+use declab_api::{Block, GrantKind, Iq, Sink, Tuning};
 use declab_engine::{Host, HostOptions};
 use declab_io::{IqFileReader, IqSource, format_from_path, name_hint};
 
@@ -191,6 +193,7 @@ fn run(args: &[String]) -> anyhow::Result<()> {
     let mut printed_log = 0u64;
     let mut last_text = String::new();
     let mut audio_said = false;
+    let trunk = o.flag("--trunk");
     loop {
         std::thread::sleep(Duration::from_millis(if live { 1000 } else { 250 }));
         let s = host.stats();
@@ -251,6 +254,42 @@ fn run(args: &[String]) -> anyhow::Result<()> {
         if s.handoff_dropped > 0 {
             println!("    dropped: {} blocks (a decoder fell behind)", s.handoff_dropped);
         }
+        if trunk {
+            for (_vid, report) in host.take_all_trunk() {
+                if let Some(st) = &report.status {
+                    println!(
+                        "    status: {} {} control {:.4} MHz",
+                        st.identity.protocol.label(),
+                        if st.locked { "locked" } else { "searching" },
+                        st.control_hz / 1e6
+                    );
+                }
+                for g in &report.grants {
+                    let who = g.group.map_or_else(
+                        || g.source.map_or(String::new(), |s| s.to_string()),
+                        |tg| format!("TG {tg}"),
+                    );
+                    println!(
+                        "    grant: {} {who} on {}{}{}",
+                        grant_kind(g.kind),
+                        g.channel.raw,
+                        g.channel.hz.map_or(String::new(), |h| format!(" {:.4} MHz", h / 1e6)),
+                        if g.encrypted { " 🔒" } else { "" },
+                    );
+                }
+                for a in &report.aliases {
+                    println!(
+                        "    alias: {} {} = {:?}",
+                        if a.is_group { "TG" } else { "radio" },
+                        a.id,
+                        a.name
+                    );
+                }
+                for sig in &report.signals {
+                    println!("    signal: {}", sig.text);
+                }
+            }
+        }
         if host.finished() || seconds.is_some_and(|lim| t0.elapsed().as_secs_f64() >= lim && live)
             || seconds.is_some_and(|lim| !live && s.samples as f64 / s.sample_rate.max(1.0) >= lim)
         {
@@ -278,6 +317,20 @@ fn run(args: &[String]) -> anyhow::Result<()> {
     drop(host);
     println!("process CPU {:.0} % of one core on average over {wall:.1} s", 100.0 * cpu / wall.max(1e-3));
     Ok(())
+}
+
+/// A short name for a grant kind, for `--trunk`.
+fn grant_kind(k: GrantKind) -> &'static str {
+    match k {
+        GrantKind::GroupVoice => "group",
+        GrantKind::PrivateVoice => "private",
+        GrantKind::GroupData => "group-data",
+        GrantKind::PrivateData => "private-data",
+        GrantKind::Emergency => "emergency",
+        GrantKind::Telephone => "telephone",
+        GrantKind::Broadcast => "broadcast",
+        GrantKind::Other => "other",
+    }
 }
 
 #[cfg(feature = "hackrf")]

@@ -16,6 +16,10 @@ use crate::panels::{AMBER, GREEN};
 const GREY: Color32 = Color32::from_gray(154);
 const TEXT: Color32 = Color32::from_gray(230);
 
+/// How recent a grant must be to count a talkgroup/radio as live (seconds).
+/// Matches the follow controller's active-call window (hang + 2 s).
+const LIVE_S: f64 = 6.0;
+
 /// The workspace's tabs.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum TrunkTab {
@@ -41,9 +45,10 @@ pub struct TrunkPage {
 }
 
 impl TrunkPage {
-    /// Draw the page. Returns `(close, dirty)`: whether the user asked to
+    /// Draw the page. `now` is the current stream time (seconds) for the
+    /// live/ago columns. Returns `(close, dirty)`: whether the user asked to
     /// close it, and whether any record or rule changed and needs saving.
-    pub fn show(&mut self, ui: &mut Ui, store: &mut TrunkStore) -> (bool, bool) {
+    pub fn show(&mut self, ui: &mut Ui, store: &mut TrunkStore, now: f64) -> (bool, bool) {
         let mut close = false;
         let mut dirty = false;
         ui.add_space(6.0);
@@ -162,7 +167,7 @@ impl TrunkPage {
                                 let search = self.search.clone();
                                 search_box(ui, &mut self.search);
                                 egui::ScrollArea::vertical().id_salt("trunk_table").show(ui, |ui| {
-                                    dirty |= talkgroups(ui, sys, &search);
+                                    dirty |= talkgroups(ui, sys, &search, now);
                                 });
                             }
                             TrunkTab::Radios => {
@@ -170,7 +175,7 @@ impl TrunkPage {
                                 let search = self.search.clone();
                                 search_box(ui, &mut self.search);
                                 egui::ScrollArea::vertical().id_salt("trunk_table").show(ui, |ui| {
-                                    dirty |= radios(ui, sys, &search);
+                                    dirty |= radios(ui, sys, &search, now);
                                 });
                             }
                             TrunkTab::History => {
@@ -264,6 +269,18 @@ fn record_button(ui: &mut Ui, record: &mut bool) -> bool {
         changed = true;
     }
     changed
+}
+
+/// The id cell, green (with a dot) while the record is live.
+fn id_cell(ui: &mut Ui, id: u32, live: bool, encrypted: bool) {
+    let (text, colour) = if live {
+        (format!("● {id}"), GREEN)
+    } else if encrypted {
+        (id.to_string(), GREY)
+    } else {
+        (id.to_string(), TEXT)
+    };
+    ui.label(RichText::new(text).color(colour));
 }
 
 fn system_header(ui: &mut Ui, sys: &mut SystemRecord) -> bool {
@@ -412,7 +429,7 @@ fn shown(name: &str, alias: &str, fallback: &str) -> String {
     }
 }
 
-fn talkgroups(ui: &mut Ui, sys: &mut SystemRecord, search: &str) -> bool {
+fn talkgroups(ui: &mut Ui, sys: &mut SystemRecord, search: &str, now: f64) -> bool {
     let mut dirty = false;
     ui.horizontal(|ui| {
         ui.label(RichText::new("Talkgroups").color(AMBER));
@@ -437,7 +454,6 @@ fn talkgroups(ui: &mut Ui, sys: &mut SystemRecord, search: &str) -> bool {
         plain_head(ui, "🔇");
         plain_head(ui, "⏺");
         ui.end_row();
-        let now = sys.last_seen;
         let name_width = sys.name_width;
         let needle = search.to_lowercase();
         let mut rows: Vec<_> = sys
@@ -465,7 +481,7 @@ fn talkgroups(ui: &mut Ui, sys: &mut SystemRecord, search: &str) -> bool {
         });
         for r in rows {
             dirty |= follow_button(ui, &mut r.follow);
-            ui.label(RichText::new(r.id.to_string()).color(if r.encrypted { GREY } else { TEXT }));
+            id_cell(ui, r.id, (0.0..LIVE_S).contains(&(now - r.last_seen)), r.encrypted);
             dirty |= name_cell(ui, &mut r.name, &r.alias, &r.id.to_string(), name_width);
             dirty |= ui.add(egui::TextEdit::singleline(&mut r.tags).hint_text("tags").desired_width(90.0)).changed();
             dirty |= ui.add(egui::TextEdit::singleline(&mut r.notes).hint_text("notes").desired_width(120.0)).changed();
@@ -482,7 +498,7 @@ fn talkgroups(ui: &mut Ui, sys: &mut SystemRecord, search: &str) -> bool {
     dirty
 }
 
-fn radios(ui: &mut Ui, sys: &mut SystemRecord, search: &str) -> bool {
+fn radios(ui: &mut Ui, sys: &mut SystemRecord, search: &str, now: f64) -> bool {
     let mut dirty = false;
     ui.horizontal(|ui| {
         ui.label(RichText::new("Radios").color(AMBER));
@@ -507,7 +523,6 @@ fn radios(ui: &mut Ui, sys: &mut SystemRecord, search: &str) -> bool {
         plain_head(ui, "🔇");
         plain_head(ui, "⏺");
         ui.end_row();
-        let now = sys.last_seen;
         let name_width = sys.name_width;
         let needle = search.to_lowercase();
         let mut rows: Vec<_> = sys
@@ -535,7 +550,7 @@ fn radios(ui: &mut Ui, sys: &mut SystemRecord, search: &str) -> bool {
         });
         for r in rows {
             dirty |= follow_button(ui, &mut r.follow);
-            ui.label(RichText::new(r.id.to_string()).color(if r.encrypted { GREY } else { TEXT }));
+            id_cell(ui, r.id, (0.0..LIVE_S).contains(&(now - r.last_seen)), r.encrypted);
             dirty |= name_cell(ui, &mut r.name, &r.alias, &r.id.to_string(), name_width);
             dirty |= ui.add(egui::TextEdit::singleline(&mut r.tags).hint_text("tags").desired_width(90.0)).changed();
             dirty |= ui.add(egui::TextEdit::singleline(&mut r.notes).hint_text("notes").desired_width(120.0)).changed();

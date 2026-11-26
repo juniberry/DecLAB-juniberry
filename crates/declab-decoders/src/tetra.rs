@@ -478,10 +478,17 @@ impl Tetra {
             // A slot carries two 30 ms frames.
             self.heard_talk(self.calls[i].id, 0.06);
         }
-        // One timeslot is played: the first to speak, until it falls quiet.
-        match self.playing {
-            Some((p, _)) if p != tn => return,
-            _ => self.playing = Some((tn, now)),
+        // With a focused call, surface only that call's timeslot; otherwise
+        // one timeslot is played: the first to speak, until it falls quiet.
+        if let Some(fid) = self.focus {
+            if call_i.map_or(true, |i| self.calls[i].id != fid) {
+                return;
+            }
+        } else {
+            match self.playing {
+                Some((p, _)) if p != tn => return,
+                _ => self.playing = Some((tn, now)),
+            }
         }
         let cell_aie = self.sysinfo.is_some_and(|s| s.encryption());
         let muted = match call_i {
@@ -839,5 +846,32 @@ mod tests {
         assert!(sink.log.iter().any(|l| l == "focus call 77"), "{:?}", sink.log);
         // Clearing the focus is silent.
         d.command(declab_api::Command::Trunk(TrunkCommand::FocusCall(None)), &mut sink);
+    }
+
+    #[test]
+    fn focusing_another_call_mutes_the_audio() {
+        let mut cell = Cell::new(234, 1234, 17);
+        let (bits, _traffic) = sim::call(&mut cell, 9001, 4_000_123, 20);
+        let mut iq = sim::modulate(&bits, RATE, 0.1);
+        sim::add_noise(&mut iq, RATE, 15.0, 300.0, 4);
+        let mut d = Factory.create();
+        // Focus a call id that is not on the air: every timeslot is muted.
+        let mut sink = Sink::default();
+        d.command(declab_api::Command::Trunk(TrunkCommand::FocusCall(Some(999))), &mut sink);
+        let tuning = Tuning { center_hz: 0.0, sample_rate: RATE, generation: 0 };
+        let mut sound = 0usize;
+        for (n, chunk) in iq.chunks(7_200).enumerate() {
+            let block = Block {
+                iq: chunk,
+                tuning,
+                first_sample: n as u64 * 7_200,
+                dropped_before: 0,
+                live: false,
+            };
+            let mut sink = Sink::default();
+            d.process(&block, &mut sink);
+            sound += sink.audio.iter().map(|a| a.samples.len()).sum::<usize>();
+        }
+        assert_eq!(sound, 0);
     }
 }

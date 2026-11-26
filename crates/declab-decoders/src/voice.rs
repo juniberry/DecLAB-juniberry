@@ -15,6 +15,7 @@
 
 use declab_api::{
     Block, Card, Command, Decoder, DecoderFactory, DecoderInfo, Family, InputSpec, Lock, Sink,
+    TrunkIdentity, TrunkStatus,
 };
 use declab_pmr::fsk4::Iq;
 use declab_pmr::nxdn::Mode;
@@ -140,6 +141,9 @@ struct Voice {
     /// after the signal drops, since a bursting repeater's call (or beacon)
     /// was otherwise on screen for half a second.
     last_card: Option<(Card, f64)>,
+    /// The system the mode on the air last reported locked, so a mode
+    /// switch can unlock it for the trunk store.
+    last_trunk: Option<TrunkIdentity>,
     now_s: f64,
 }
 
@@ -165,6 +169,7 @@ impl Voice {
             decimate: Decimate3::new(),
             narrow: Vec::new(),
             last_card: None,
+            last_trunk: None,
             now_s: 0.0,
         }
     }
@@ -208,20 +213,6 @@ impl Decoder for Voice {
                 out.locations.push(l);
             }
             out.ip.append(&mut m.sink.ip);
-            // A control channel's grants, from whichever mode heard them.
-            out.follow.append(&mut m.sink.follow);
-            // Trunk reports: events merge; the status is the first mode that
-            // reports one (the mode on the air).
-            let t = &mut m.sink.trunk;
-            out.trunk.grants.append(&mut t.grants);
-            out.trunk.calls.append(&mut t.calls);
-            out.trunk.aliases.append(&mut t.aliases);
-            out.trunk.sites.append(&mut t.sites);
-            out.trunk.channel_freqs.append(&mut t.channel_freqs);
-            out.trunk.signals.append(&mut t.signals);
-            if out.trunk.status.is_none() {
-                out.trunk.status = t.status.take();
-            }
         }
         // Keep the mode that is on the air while it stays locked; else take
         // whichever has locked.
@@ -235,7 +226,44 @@ impl Decoder for Voice {
                 Some(i) => out.log(format!("detected {}", self.modes[i].name)),
                 None => out.log(format!("signal lost, listening for {LISTENING}")),
             }
+            // The mode on the air changed: whatever trunk system the old one
+            // had reported is no longer on the air, so unlock it for the
+            // trunk store (the adapters only ever unlock themselves).
+            if let Some(id) = self.last_trunk.take() {
+                out.trunk.status = Some(TrunkStatus {
+                    identity: id,
+                    locked: false,
+                    since_s: self.now_s,
+                    ..TrunkStatus::default()
+                });
+            }
             self.active = next;
+        }
+        // Trunk reports and the follow path: only from the mode on the air.
+        // The other decoders still run for detection, and on a signal that
+        // is not theirs they read nonsense whose CRC sometimes passes (DMR
+        // on an NXDN carrier produced phantom Tier III systems).
+        if let Some(a) = self.active {
+            let m = &mut self.modes[a];
+            out.follow.append(&mut m.sink.follow);
+            let t = &mut m.sink.trunk;
+            out.trunk.grants.append(&mut t.grants);
+            out.trunk.calls.append(&mut t.calls);
+            out.trunk.aliases.append(&mut t.aliases);
+            out.trunk.sites.append(&mut t.sites);
+            out.trunk.channel_freqs.append(&mut t.channel_freqs);
+            out.trunk.signals.append(&mut t.signals);
+            if out.trunk.status.is_none() {
+                out.trunk.status = t.status.take();
+            }
+            // Which system this VFO has been reporting, so the switch above
+            // can unlock it.
+            self.last_trunk = out
+                .trunk
+                .status
+                .as_ref()
+                .filter(|s| s.locked)
+                .map(|s| s.identity.clone());
         }
         match self.active {
             Some(a) => {
@@ -329,7 +357,59 @@ mod tests {
     use declab_pmr::dmr::Source;
     use declab_pmr::dmr::pdu::{FullLc, ServiceOptions, ShortLc};
     use declab_pmr::dmr::sim::{self as dsim, Repeater};
-    use declab_pmr::nxdn::{Message, sim as nsim};
+    use declab_pmr::nxdn::{CacMsg, Lich, Message, Rfct, Steal, sim as nsim};
+
+    /// A Type C CAC beacon: SRV_INFO naming a system, a frame at a time.
+    fn nxdn_beacon() -> Vec<u8> {
+        let lich = Lich::new(Rfct::Rcch, 0, Steal::Both, true);
+        let mut srv = CacMsg::default();
+        srv.put(2, 6, 0x19);
+        srv.put(8, 24, (0x2A1u32 << 12) | 5);
+        let mut bits = Vec::new();
+        for _ in 0..40 {
+            bits.extend(nsim::frame_cac(lich, 3, &srv));
+        }
+        bits
+    }
+
+    #[test]
+    fn a_nxdn_control_channel_reports_nxdn_only() {
+        // The other modes run for detection on the same samples; on an NXDN
+        // carrier they must contribute no trunk reports (a stray DMR CSBK
+        // whose CRC passed produced phantom Tier III systems).
+        let mut iq = nsim::modulate(&nxdn_beacon(), RATE, 0.1);
+        declab_pmr::fsk4::add_noise(&mut iq, RATE, 25.0, 6_250.0, 300.0, 11);
+        let mut d = Factory.create();
+        let tuning = Tuning { center_hz: 0.0, sample_rate: RATE, generation: 0 };
+        let mut protocols = std::collections::HashSet::new();
+        let mut nxdn_status = false;
+        for (n, chunk) in iq.chunks(2_400).enumerate() {
+            let block = Block {
+                iq: chunk,
+                tuning,
+                first_sample: n as u64 * 2_400,
+                dropped_before: 0,
+                live: false,
+            };
+            let mut sink = Sink::default();
+            d.process(&block, &mut sink);
+            if let Some(s) = &sink.trunk.status {
+                protocols.insert(s.identity.protocol);
+                if s.locked && s.identity.protocol == TrunkProtocol::Nxdn {
+                    nxdn_status = true;
+                }
+            }
+            for g in &sink.trunk.grants {
+                protocols.insert(g.identity.protocol);
+            }
+        }
+        assert!(nxdn_status, "the NXDN system is reported");
+        assert_eq!(
+            protocols,
+            std::collections::HashSet::from([TrunkProtocol::Nxdn]),
+            "only the mode on the air reports"
+        );
+    }
 
     const RATE: f64 = 72_000.0;
 

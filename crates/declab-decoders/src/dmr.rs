@@ -613,7 +613,11 @@ impl Dmr {
         };
         // A Tier III control channel's status, sent only while it is locked
         // (or just after), so an idle repeater does not mint a system.
-        let cc = st.csbks > 0 && self.calls.iter().all(Option::is_none) && source.is_some();
+        // A Tier III control channel repeats its CSBKs constantly; a real
+        // one has several by the first report. A stray CSBK whose CRC
+        // happened to pass on a foreign carrier (NXDN bursts read as DMR
+        // sync now and then) must not mint a system.
+        let cc = st.csbks >= 3 && self.calls.iter().all(Option::is_none) && source.is_some();
         let had = self.last_status.as_ref().is_some_and(|s| s.locked);
         if cc || had {
             let status = TrunkStatus {

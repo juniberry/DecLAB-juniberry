@@ -18,10 +18,10 @@ use std::collections::{HashMap, VecDeque};
 use crate::heard::HeardList;
 use declab_api::{
     Audio, Block, Card, Decoder, DecoderFactory, DecoderInfo, Family, Gauge, GrantKind, InputSpec,
-    Iq, Lock, Sink, TrunkChannel, TrunkGrant, TrunkIdentity, TrunkProtocol, TrunkSignal, TrunkStatus,
+    Iq, Lock, Sink, TrunkAlias, TrunkChannel, TrunkGrant, TrunkIdentity, TrunkProtocol, TrunkSignal, TrunkStatus,
 };
 use declab_pmr::dmr::ambe::AmbeFrame;
-use declab_pmr::p25::{Band, Tsbk};
+use declab_pmr::p25::{Band, Tsbk, alias};
 use declab_pmr::p25p2::receiver::{RATE, SNR_GATE_DB};
 use declab_pmr::p25p2::{Event, MacMsg, MacOp, MacPdu, Receiver, scramble};
 use declab_pmr::vocoder::ambe2::{self, Ambe2Decoder, FrameKind};
@@ -157,6 +157,10 @@ struct P25p2 {
     control_channel: Option<(u8, u16)>,
     /// The correction last reported, so it is logged once.
     logged_correction: Option<f64>,
+    /// Motorola talker aliases: the FACCH-S carrier and the LCCH's
+    /// vendor TSBK carrier.
+    facch_alias: alias::FacchAssembler,
+    tsbk_alias: alias::TsbkAssembler,
 }
 
 impl P25p2 {
@@ -191,6 +195,8 @@ impl P25p2 {
             system_text: None,
             control_channel: None,
             logged_correction: None,
+            facch_alias: alias::FacchAssembler::default(),
+            tsbk_alias: alias::TsbkAssembler::default(),
         }
     }
 
@@ -249,6 +255,15 @@ impl P25p2 {
     }
 
     fn mac(&mut self, ch: u8, pdu: MacPdu, out: &mut Sink) {
+        // The Motorola talker alias rides FACCH-S vendor PDUs; the
+        // assembler returns (alias, talkgroup) when complete.
+        for m in &pdu.messages {
+            if let MacMsg::Other { op: 0x91 | 0x95, bytes } = m
+                && let Some((a, _tg)) = self.facch_alias.add(bytes, self.now_s)
+            {
+                self.alias(a, out);
+            }
+        }
         match pdu.op {
             MacOp::Ptt => {
                 if let Some((src, grp, alg, _)) = pdu.ptt {
@@ -283,6 +298,18 @@ impl P25p2 {
                 }
             }
         }
+    }
+
+    /// An OTA radio name, once its alias has reassembled.
+    fn alias(&mut self, a: alias::Alias, out: &mut Sink) {
+        self.note("alias".into(), format!("{} is “{}”", a.radio_id, a.name), out);
+        out.trunk.aliases.push(TrunkAlias {
+            identity: self.identity(),
+            is_group: false,
+            id: a.radio_id,
+            name: a.name,
+            at_s: self.now_s,
+        });
     }
 
     fn voice(&mut self, ch: u8, frames: &[AmbeFrame], out: &mut Sink) {
@@ -441,6 +468,12 @@ impl P25p2 {
             raw: Vec::new(),
         });
         match t {
+            Tsbk::VendorAlias { source, index, count, data, .. } => {
+                if let Some(a) = self.tsbk_alias.add(source, index, count, data, self.now_s) {
+                    self.alias(a, out);
+                }
+                return;
+            }
             Tsbk::GroupGrant { opts, band, channel, group, source } => {
                 self.trunk_grant(
                     GrantKind::GroupVoice,

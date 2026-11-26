@@ -93,9 +93,10 @@ All reassemble to the framing above:
 
 # What this unblocks
 
-The P25 alias was gated on documentation (TRUNK_TRACKING_PLAN.md M6
-note). It is now unblocked: port the framing + cipher into
-`declab-pmr/src/p25` (phase 1 LDU1/TDULC LC carriers) and
-`declab-pmr/src/p25p2` (FACCH-S), reassemble fragments in the
-adapters, and emit `TrunkAlias` for the store. TSBK opcode 0x15 needs
-the `tsbk_vendor.go` block layout fetched before implementation.
+Landed 2026-11-26 in `crates/declab-pmr/src/p25/alias.rs`: the framing +
+cipher port (`decode_message`) and the three fragment assemblers
+(`LcAssembler` for the phase 1 voice channel, `FacchAssembler` for phase 2
+FACCH-S, `TsbkAssembler` for the control channel's vendor TSBK 0x15,
+parsed as `Tsbk::VendorAlias`). The P25 and p25p2 adapters emit
+`TrunkAlias` and the trunk store fills the radio's OTA alias. Pinned
+against the #376 ground truth (RID 200062 → "CRIO 0062", CRC 0x6A96).

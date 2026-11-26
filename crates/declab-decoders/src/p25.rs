@@ -13,11 +13,11 @@ use crate::heard::HeardList;
 
 use declab_api::{
     Audio, Block, Card, Decoder, DecoderFactory, DecoderInfo, Family, Gauge, GrantKind, InputSpec,
-    Iq, Lock, Sink, TrunkChannel, TrunkGrant, TrunkIdentity, TrunkProtocol, TrunkSignal, TrunkStatus,
+    Iq, Lock, Sink, TrunkAlias, TrunkChannel, TrunkGrant, TrunkIdentity, TrunkProtocol, TrunkSignal, TrunkStatus,
 };
 use declab_pmr::p25::imbe_frame::ImbeFrame;
 use declab_pmr::p25::receiver::{RATE, SNR_GATE_DB};
-use declab_pmr::p25::{Band, Event, Lc, Receiver, Tsbk};
+use declab_pmr::p25::{Band, Event, Lc, Receiver, Tsbk, alias};
 use declab_pmr::vocoder::ambe2::{self, FrameKind};
 use declab_pmr::vocoder::{ImbeDecoder, Upsample6};
 
@@ -127,6 +127,10 @@ struct P25 {
     frames_out: u64,
     pcm8: Vec<f32>,
     pcm48: Vec<f32>,
+    /// Motorola talker aliases: the voice-channel LC carrier and the
+    /// control channel's vendor TSBK carrier.
+    lc_alias: alias::LcAssembler,
+    tsbk_alias: alias::TsbkAssembler,
 }
 
 impl P25 {
@@ -160,6 +164,8 @@ impl P25 {
             frames_out: 0,
             pcm8: Vec::with_capacity(9 * ambe2::FRAME),
             pcm48: Vec::with_capacity(54 * ambe2::FRAME),
+            lc_alias: alias::LcAssembler::default(),
+            tsbk_alias: alias::TsbkAssembler::default(),
         }
     }
 
@@ -343,6 +349,18 @@ impl P25 {
         });
     }
 
+    /// An OTA radio name, once its alias has reassembled.
+    fn alias(&mut self, a: alias::Alias, out: &mut Sink) {
+        self.note(format!("talker alias: {} is “{}”", a.radio_id, a.name), out);
+        out.trunk.aliases.push(TrunkAlias {
+            identity: self.identity(),
+            is_group: false,
+            id: a.radio_id,
+            name: a.name,
+            at_s: self.now_s,
+        });
+    }
+
     fn tsbk(&mut self, t: Tsbk, out: &mut Sink) {
         if let Tsbk::Iden { id, band } = t {
             self.bands.insert(id, band);
@@ -354,6 +372,12 @@ impl P25 {
             raw: Vec::new(),
         });
         match t {
+            Tsbk::VendorAlias { source, index, count, data, .. } => {
+                if let Some(a) = self.tsbk_alias.add(source, index, count, data, self.now_s) {
+                    self.alias(a, out);
+                }
+                return;
+            }
             Tsbk::GroupGrant { opts, band, channel, group, source } => {
                 self.follow(band, channel, format!("TG {group}"), opts.encrypted(), out);
                 self.trunk_grant(
@@ -485,7 +509,14 @@ impl P25 {
                     self.encrypted = header.encrypted();
                     self.header_tg = Some((header.tgid, header.encrypted()));
                 }
-                Event::Lc { lc } => self.start_call(lc, out),
+                Event::Lc { lc } => {
+                    if let Lc::Other { lcf: 0x15 | 0x17, bytes, .. } = lc {
+                        if let Some(a) = self.lc_alias.add(&bytes, self.now_s) {
+                            self.alias(a, out);
+                        }
+                    }
+                    self.start_call(lc, out);
+                }
                 Event::Encryption { algid, .. } => self.encrypted = algid != 0x80,
                 Event::Voice { frames } => self.voice(&frames, out),
                 Event::End => self.end_call(out),

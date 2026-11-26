@@ -25,6 +25,7 @@
 //!  TSDU  (360+)      one to three TSBKs, rate ½ trellis, CRC-CCITT
 //! ```
 
+pub mod alias;
 pub mod fec;
 pub mod imbe_frame;
 pub mod receiver;
@@ -342,6 +343,16 @@ pub enum Tsbk {
         band: u8,
         channel: u16,
     },
+    /// Motorola/Harris talker-alias fragment (vendor TSBK 0x15): three
+    /// cipher bytes per block; the alias decodes when all count blocks
+    /// have arrived (see `alias::TsbkAssembler`).
+    VendorAlias {
+        mfid: u8,
+        source: u32,
+        index: u8,
+        count: u8,
+        data: [u8; 3],
+    },
     Other {
         opcode: u8,
         mfid: u8,
@@ -423,6 +434,15 @@ impl Tsbk {
         let mfid = b[1];
         let f = |s: usize, l: usize| bits(b, s, l);
         if !matches!(mfid, 0 | 1) {
+            if opcode == 0x15 && b.len() >= 8 && matches!(mfid, 0x90 | 0xA4) {
+                return Tsbk::VendorAlias {
+                    mfid,
+                    source: f(16, 24) as u32,
+                    index: f(40, 8) as u8,
+                    count: f(48, 8) as u8,
+                    data: [b[5], b[6], b[7]],
+                };
+            }
             return Tsbk::Other { opcode, mfid, last };
         }
         match opcode {
@@ -585,6 +605,13 @@ impl Tsbk {
                 set(64, 16, u64::from(b2.2));
                 2
             }
+            Tsbk::VendorAlias { source, index, count, data, .. } => {
+                set(16, 24, u64::from(source));
+                set(40, 8, u64::from(index));
+                set(48, 8, u64::from(count));
+                set(56, 24, u64::from(data[0]) << 16 | u64::from(data[1]) << 8 | u64::from(data[2]));
+                0x15
+            }
             Tsbk::Other { opcode, .. } => opcode,
         };
         b[0] = 0x80 | (op & 0x3f);
@@ -596,8 +623,7 @@ impl Tsbk {
             Tsbk::Other { last, .. } => last,
             _ => true,
         }
-    }
-}
+    }}
 
 impl fmt::Display for Tsbk {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -671,6 +697,16 @@ impl fmt::Display for Tsbk {
                     "ADJ_SITE system {system:03X} RFSS {rfss} site {site} on {band}-{channel}"
                 )
             }
+            Tsbk::VendorAlias {
+                mfid,
+                source,
+                count,
+                ..
+            } => write!(
+                f,
+                "talker alias block from {source}, {count} block{} (MFID {mfid:#04x})",
+                if count == 1 { "" } else { "s" }
+            ),
             Tsbk::Other {
                 opcode,
                 mfid: 0 | 1,

@@ -213,6 +213,23 @@ mod tests {
     }
 
     #[test]
+    fn an_alias_fills_the_radio_s_ota_name() {
+        let mut store = TrunkStore::default();
+        let id = identity();
+        let mut report = TrunkReport::default();
+        report.aliases.push(declab_api::TrunkAlias {
+            identity: id.clone(),
+            is_group: false,
+            id: 200062,
+            name: "CRIO 0062".into(),
+            at_s: 2.0,
+        });
+        store.apply(&report);
+        let sys = store.systems.get(&SystemKey("p25-nac-293".into())).unwrap();
+        assert_eq!(sys.radios[&200062].alias, "CRIO 0062");
+    }
+
+    #[test]
     fn a_grant_creates_a_talkgroup_and_radio() {
         let mut store = TrunkStore::default();
         let id = identity();

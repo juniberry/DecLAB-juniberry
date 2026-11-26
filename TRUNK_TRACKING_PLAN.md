@@ -3,8 +3,10 @@
 Status: **mostly landed** (2026-11-25) — M0/M1/M2 (full UX), M3 (DMR), M4
 (NXDN Type C), M5 (TETRA) and M2.5 (P25 phase 2 LCCH) are done; recording,
 CSV and a CLI `--trunk` are in. `docs/DESIGN.md` has a short section.
-Remaining: OTA aliases (deferred on reference documentation, see the note
-under "Remaining").
+The P25 Motorola talker alias (M6) landed 2026-11-26 (framing, cipher,
+all three carriers); the DMR alias is still open. Remaining: OTA aliases
+for DMR (pending a checked layout), and the NXDN Type C air-path
+verification is blocked on a receiver sync bug (see the note under M4).
 
 Decisions confirmed by the user:
 
@@ -96,7 +98,25 @@ Decisions confirmed by the user:
   grants, aliases and control-channel signalling) as it arrives, for headless
   control-channel monitoring.
 
-Remaining: M6 polish (OTA aliases).
+Remaining: M6 polish (DMR OTA aliases).
+
+**M6 P25 Motorola talker alias** — done (2026-11-26). Ported from
+GopherTrunk's clean-room work (Apache-2.0, issues #376/#773, attribution
+in `crates/declab-pmr/src/p25/alias.rs`): the message framing (SUID =
+WACN(20)+system(12)+radio(24), obfuscated UTF-16 BE alias, trailing
+CRC-16/GSM over SUID+cipher, the cipher region self-delimiting so
+block pad is stripped), the length-seeded per-byte cipher with its
+256-byte table, and all three fragment carriers — phase 1 voice-channel
+link control (LCF 0x15 header / 0x17 blocks, 44 bits each), phase 2
+FACCH-S MAC PDUs (0x91 header / 0x95 data, nibble-aligned fragments,
+fixed 64/100-bit widths), and the control channel's vendor TSBK 0x15
+under MFID 0x90/0xA4 (now `Tsbk::VendorAlias`, never falling through
+the standard path). Both P25 adapters emit `TrunkAlias` for the radio;
+the store fills the record's OTA alias (test:
+`an_alias_fills_the_radio_s_ota_name`). The decoders pin the real
+capture ground truth: RID 200062 → "CRIO 0062", CRC 0x6A96
+(`decodes_the_real_capture_message`, `assembles_the_facch_pdus`,
+`the_lc_assembler_reassembles_44_bit_blocks`).
 
 **M4 (NXDN Type C CAC)** — done (2026-11-25). The RCCH frame's CAC (LICH
 fct 0, 300 bits after the LICH) decodes whole: 155 bits (SR + a 147-bit
@@ -149,23 +169,33 @@ status needs three CSBKs, so a stray one cannot mint a system. Test:
 Everything up to here is done and tested in simulation; the open items, in
 the order that pays:
 
-1. **Verify the NXDN Type C air path on the real capture**
-   (`captures/NXDN_422.213MHz_10Msps.cs8`). The CAC channel coder (CRC-16
-   started 0xC3EE, 155-bit message, 12×25 interleave) and the field
-   layouts come from DSD-FME and pass a round-trip test, but no real
-   frame has confirmed them. If CAC CRCs fail on the air, suspect the CRC
-   scheme or the message length first; the receiver logs `CRC fails` and
-   `CAC messages` on the card. Then confirm a follow: enter the band plan
-   in the workspace header and watch a follower open on a grant.
-2. **Type D/IDAS (SCCH)** if a real system needs it: the OSM/ISM 24-bit
+1. **NXDN Type C air path: BLOCKED on a receiver sync bug.** The real
+   capture `captures/NXDN_422.213MHz_10Msps.cs8` decodes 60 s of
+   signal (in −23.6 dBFS) with the mode detector never leaving
+   Searching: no LICH sync at 0 Hz offset nor ±15/30/50/75 kHz. An
+   offline spectrum analysis of the file shows a strong FM carrier at
+   exactly 0 Hz offset (in ±5 MHz of deviation energy — normal for a
+   control channel with data bursts) with an 18 kHz component and a
+   second, 2.213 MHz-away carrier with ~13 kHz deviation energy, so
+   the signal is there and the receiver's LICH/correlator path is the
+   suspect. Next step: run the NXDN receiver against the capture
+   directly (bypassing the voice adapter's multi-mode scan, e.g. a
+   temporary `nxdn`-only mode or a `declab-pmr` example like
+   `tetra_file`) and debug `Receiver::process`'s sync acquisition on
+   the real symbols. The CAC layouts themselves remain unverified
+   against this file until sync works.
+2. **DMR OTA aliases** (M6): check the talker-alias PDU layout against
+   SDRTrunk/DSD-FME documentation and a capture
+   (`captures/DMR_MOTO_CONNECT_451.524MHz_10Msps.cs8` exists) before
+   implementing. The shared alias-report path (`TrunkAlias` → store)
+   landed with the P25 alias work, so DMR only needs its own fragment
+   decoder.
+3. **Type D/IDAS (SCCH)** if a real system needs it: the OSM/ISM 24-bit
    message format (DSD-FME's `NXDN_decode_scch`, area/repeater/id layout,
    busy-repeater grants) is a separate decoder from the CAC.
-3. **M6 OTA aliases** — P25 Motorola: the reference is collected in
-   `docs/references/motorola-talker-alias.md`; the TSBK 0x15 block bit
-   layout still needs fetching from GopherTrunk's `tsbk_vendor.go`. DMR:
-   check the talker-alias PDU layout against SDRTrunk/DSD-FME and a
-   capture before implementing. NXDN/TETRA have no standard alias.
-4. Simulators for every change: extend `nxdn_trunk_make` / `sim::frame_cac`
+4. NXDN/TETRA have no standard broadcast alias; nothing to do unless
+   vendor documentation turns up.
+5. Simulators for every change: extend `nxdn_trunk_make` / `sim::frame_cac`
    first, then the adapter, then the test. `cargo test --workspace` is
    green; keep it so.
 
@@ -206,25 +236,18 @@ distance 0, is a real idle/hangtime phase 1 carrier of a mixed-phase
 system — NOT a phase 2 misread. A modulation-level rejection (the
 H-DQPSK idea) was explored and correctly abandoned.
 
-**OTA aliases (M6), deferred pending reference documentation** (decided
-2026-11-25): all four protocols will get aliases, but each is blocked on
-documentation the user will collect:
+**OTA aliases (M6)** — the P25 Motorola alias landed (2026-11-26, see
+the progress log); the remaining work, by protocol:
 
 - **DMR** — implementable now in principle (Motorola talker alias as
   Data-Header/UDT blocks, UTF-8/UTF-16 reassembly); decode only after
   checking the layout against SDRTrunk/DSD-FME documentation and a capture.
-- **P25** — no standard alias in phase 1/2; only vendor-specific (Motorola)
-  blocks. Implement once the format documentation is in hand.
-  **Documentation collected 2026-11-25** (GopherTrunk's field guide, now
-  summarised in `docs/references/motorola-talker-alias.md`): the framing
-  (SUID = WACN(20)+System(12)+RadioID(24), obfuscated UTF-16 BE alias,
-  trailing CRC-16/GSM), the clean-room per-byte cipher (length-seeded
-  16-bit additive accumulator + 256-byte LUT + odd-multiplier inverse),
-  and the carriers (phase 1 LDU1/TDULC link control, phase 2 FACCH-S,
-  vendor TSBK opcode 0x15 under MFID 0x90/0xA4). GopherTrunk is
-  Apache-2.0, so its implementation may be ported with attribution; the
-  TSBK 0x15 block bit layout still needs fetching from
-  `tsbk_vendor.go`.
+  The emit/store path exists (`TrunkAlias`), only the DMR fragment decode
+  is missing.
+- **P25** — done 2026-11-26 (framing + cipher + the three carriers, see
+  the progress log; reference notes in
+  `docs/references/motorola-talker-alias.md`, with the TSBK 0x15 layout
+  from GopherTrunk's `tsbk_vendor.go`).
 - **NXDN** — no standard broadcast alias; revisit if documentation on any
   IDAS/NEXEDGE vendor extension turns up.
 - **TETRA** — air interface carries numeric SSI/TSI only; names are not

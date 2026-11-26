@@ -11,7 +11,7 @@
 use declab_trunk::{FollowChoice, FollowMode, SystemKey, SystemRecord, TrunkStore};
 use eframe::egui::{self, Color32, RichText, Ui};
 
-use crate::panels::{AMBER, GREEN};
+use crate::panels::{AMBER, GREEN, RED};
 
 const GREY: Color32 = Color32::from_gray(154);
 const TEXT: Color32 = Color32::from_gray(230);
@@ -37,6 +37,15 @@ pub struct TrunkPage {
     pub selected: Option<SystemKey>,
     /// Free-text filter over the talkgroup/radio tables.
     pub search: String,
+    /// Show only records whose call is currently on the air.
+    pub live_only: bool,
+    /// Talkgroups and radios whose call is being recorded right now.
+    pub recording_tgs: std::collections::BTreeSet<u32>,
+    pub recording_radios: std::collections::BTreeSet<u32>,
+    /// Talkgroups and radios whose call is being heard right now (a follower
+    /// is locked and decoding their audio).
+    pub active_tgs: std::collections::BTreeSet<u32>,
+    pub active_radios: std::collections::BTreeSet<u32>,
     pub tab: TrunkTab,
     /// A one-line status from the last import/export.
     pub notice: Option<String>,
@@ -165,17 +174,19 @@ impl TrunkPage {
                             TrunkTab::Talkgroups => {
                                 let Some(sys) = store.systems.get_mut(&key) else { return };
                                 let search = self.search.clone();
-                                search_box(ui, &mut self.search);
+                                let live_only = self.live_only;
+                                search_box(ui, &mut self.search, &mut self.live_only);
                                 egui::ScrollArea::vertical().id_salt("trunk_table").show(ui, |ui| {
-                                    dirty |= talkgroups(ui, sys, &search, now);
+                                    dirty |= talkgroups(ui, sys, &search, now, live_only, &self.recording_tgs, &self.active_tgs);
                                 });
                             }
                             TrunkTab::Radios => {
                                 let Some(sys) = store.systems.get_mut(&key) else { return };
                                 let search = self.search.clone();
-                                search_box(ui, &mut self.search);
+                                let live_only = self.live_only;
+                                search_box(ui, &mut self.search, &mut self.live_only);
                                 egui::ScrollArea::vertical().id_salt("trunk_table").show(ui, |ui| {
-                                    dirty |= radios(ui, sys, &search, now);
+                                    dirty |= radios(ui, sys, &search, now, live_only, &self.recording_radios, &self.active_radios);
                                 });
                             }
                             TrunkTab::History => {
@@ -255,10 +266,22 @@ fn follow_button(ui: &mut Ui, choice: &mut FollowChoice) -> bool {
 }
 
 /// The record toggle: whether a followed call on this record is recorded to a
-/// WAV.
-fn record_button(ui: &mut Ui, record: &mut bool) -> bool {
-    let (label, colour) = if *record { ("⏺", AMBER) } else { ("○", GREY) };
-    let tip = if *record { "recording (click to stop)" } else { "record calls (click to start)" };
+/// WAV. `active` is true while that call is actually being written.
+fn record_button(ui: &mut Ui, record: &mut bool, active: bool) -> bool {
+    let (label, colour) = if active {
+        ("●", RED)
+    } else if *record {
+        ("⏺", AMBER)
+    } else {
+        ("○", GREY)
+    };
+    let tip = if active {
+        "recording now"
+    } else if *record {
+        "recording (click to stop)"
+    } else {
+        "record calls (click to start)"
+    };
     let mut changed = false;
     if ui
         .button(RichText::new(label).color(colour))
@@ -269,6 +292,11 @@ fn record_button(ui: &mut Ui, record: &mut bool) -> bool {
         changed = true;
     }
     changed
+}
+
+/// Whether a record was granted within the live window.
+fn is_live(now: f64, last: f64) -> bool {
+    (0.0..LIVE_S).contains(&(now - last))
 }
 
 /// The id cell, green (with a dot) while the record is live.
@@ -429,7 +457,7 @@ fn shown(name: &str, alias: &str, fallback: &str) -> String {
     }
 }
 
-fn talkgroups(ui: &mut Ui, sys: &mut SystemRecord, search: &str, now: f64) -> bool {
+fn talkgroups(ui: &mut Ui, sys: &mut SystemRecord, search: &str, now: f64, live_only: bool, recording: &std::collections::BTreeSet<u32>, active: &std::collections::BTreeSet<u32>) -> bool {
     let mut dirty = false;
     ui.horizontal(|ui| {
         ui.label(RichText::new("Talkgroups").color(AMBER));
@@ -460,12 +488,13 @@ fn talkgroups(ui: &mut Ui, sys: &mut SystemRecord, search: &str, now: f64) -> bo
             .talkgroups
             .values_mut()
             .filter(|r| {
-                needle.is_empty()
-                    || r.id.to_string().contains(&needle)
-                    || r.name.to_lowercase().contains(&needle)
-                    || r.alias.to_lowercase().contains(&needle)
-                    || r.tags.to_lowercase().contains(&needle)
-                    || r.notes.to_lowercase().contains(&needle)
+                (!live_only || is_live(now, r.last_seen))
+                    && (needle.is_empty()
+                        || r.id.to_string().contains(&needle)
+                        || r.name.to_lowercase().contains(&needle)
+                        || r.alias.to_lowercase().contains(&needle)
+                        || r.tags.to_lowercase().contains(&needle)
+                        || r.notes.to_lowercase().contains(&needle))
             })
             .collect();
         rows.sort_by(|a, b| {
@@ -481,7 +510,7 @@ fn talkgroups(ui: &mut Ui, sys: &mut SystemRecord, search: &str, now: f64) -> bo
         });
         for r in rows {
             dirty |= follow_button(ui, &mut r.follow);
-            id_cell(ui, r.id, (0.0..LIVE_S).contains(&(now - r.last_seen)), r.encrypted);
+            id_cell(ui, r.id, active.contains(&r.id) || is_live(now, r.last_seen), r.encrypted);
             dirty |= name_cell(ui, &mut r.name, &r.alias, &r.id.to_string(), name_width);
             dirty |= ui.add(egui::TextEdit::singleline(&mut r.tags).hint_text("tags").desired_width(90.0)).changed();
             dirty |= ui.add(egui::TextEdit::singleline(&mut r.notes).hint_text("notes").desired_width(120.0)).changed();
@@ -490,7 +519,7 @@ fn talkgroups(ui: &mut Ui, sys: &mut SystemRecord, search: &str, now: f64) -> bo
             ui.label(crate::panels::clock((now - r.last_seen).max(0.0)));
             ui.label(if r.encrypted { "🔒" } else { "" });
             dirty |= ui.checkbox(&mut r.lockout, "").on_hover_text("lock out").changed();
-            dirty |= record_button(ui, &mut r.record);
+            dirty |= record_button(ui, &mut r.record, recording.contains(&r.id));
             ui.end_row();
         }
         ui.data_mut(|d| d.insert_temp(sort_id, by));
@@ -498,7 +527,7 @@ fn talkgroups(ui: &mut Ui, sys: &mut SystemRecord, search: &str, now: f64) -> bo
     dirty
 }
 
-fn radios(ui: &mut Ui, sys: &mut SystemRecord, search: &str, now: f64) -> bool {
+fn radios(ui: &mut Ui, sys: &mut SystemRecord, search: &str, now: f64, live_only: bool, recording: &std::collections::BTreeSet<u32>, active: &std::collections::BTreeSet<u32>) -> bool {
     let mut dirty = false;
     ui.horizontal(|ui| {
         ui.label(RichText::new("Radios").color(AMBER));
@@ -529,12 +558,13 @@ fn radios(ui: &mut Ui, sys: &mut SystemRecord, search: &str, now: f64) -> bool {
             .radios
             .values_mut()
             .filter(|r| {
-                needle.is_empty()
-                    || r.id.to_string().contains(&needle)
-                    || r.name.to_lowercase().contains(&needle)
-                    || r.alias.to_lowercase().contains(&needle)
-                    || r.tags.to_lowercase().contains(&needle)
-                    || r.notes.to_lowercase().contains(&needle)
+                (!live_only || is_live(now, r.last_seen))
+                    && (needle.is_empty()
+                        || r.id.to_string().contains(&needle)
+                        || r.name.to_lowercase().contains(&needle)
+                        || r.alias.to_lowercase().contains(&needle)
+                        || r.tags.to_lowercase().contains(&needle)
+                        || r.notes.to_lowercase().contains(&needle))
             })
             .collect();
         rows.sort_by(|a, b| {
@@ -550,7 +580,7 @@ fn radios(ui: &mut Ui, sys: &mut SystemRecord, search: &str, now: f64) -> bool {
         });
         for r in rows {
             dirty |= follow_button(ui, &mut r.follow);
-            id_cell(ui, r.id, (0.0..LIVE_S).contains(&(now - r.last_seen)), r.encrypted);
+            id_cell(ui, r.id, active.contains(&r.id) || is_live(now, r.last_seen), r.encrypted);
             dirty |= name_cell(ui, &mut r.name, &r.alias, &r.id.to_string(), name_width);
             dirty |= ui.add(egui::TextEdit::singleline(&mut r.tags).hint_text("tags").desired_width(90.0)).changed();
             dirty |= ui.add(egui::TextEdit::singleline(&mut r.notes).hint_text("notes").desired_width(120.0)).changed();
@@ -559,7 +589,7 @@ fn radios(ui: &mut Ui, sys: &mut SystemRecord, search: &str, now: f64) -> bool {
             ui.label(crate::panels::clock((now - r.last_seen).max(0.0)));
             ui.label(if r.encrypted { "🔒" } else { "" });
             dirty |= ui.checkbox(&mut r.lockout, "").on_hover_text("lock out").changed();
-            dirty |= record_button(ui, &mut r.record);
+            dirty |= record_button(ui, &mut r.record, recording.contains(&r.id));
             ui.end_row();
         }
         ui.data_mut(|d| d.insert_temp(sort_id, by));
@@ -568,7 +598,7 @@ fn radios(ui: &mut Ui, sys: &mut SystemRecord, search: &str, now: f64) -> bool {
 }
 
 /// The free-text search box over the current table.
-fn search_box(ui: &mut Ui, search: &mut String) {
+fn search_box(ui: &mut Ui, search: &mut String, live_only: &mut bool) {
     ui.horizontal(|ui| {
         ui.label(RichText::new("search").color(GREY).size(12.0));
         ui.add(
@@ -576,6 +606,7 @@ fn search_box(ui: &mut Ui, search: &mut String) {
                 .hint_text("name, TG or radio")
                 .desired_width(220.0),
         );
+        ui.checkbox(live_only, "live only");
     });
 }
 

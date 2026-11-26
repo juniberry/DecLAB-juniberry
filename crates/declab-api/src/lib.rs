@@ -613,6 +613,17 @@ pub struct TrunkSite {
     pub detail: String,
 }
 
+/// A channel-number → frequency mapping announced by the control channel
+/// (DMR Tier III `Chan_Freq`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TrunkChannelFreq {
+    pub identity: TrunkIdentity,
+    /// The logical channel number (LPCN).
+    pub lpcn: u16,
+    /// The downlink (receive) frequency, Hz.
+    pub hz: f64,
+}
+
 /// A decoded control-channel message, for the signalling log.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TrunkSignal {
@@ -633,6 +644,7 @@ pub struct TrunkReport {
     pub calls: Vec<TrunkCallEvent>,
     pub aliases: Vec<TrunkAlias>,
     pub sites: Vec<TrunkSite>,
+    pub channel_freqs: Vec<TrunkChannelFreq>,
     pub signals: Vec<TrunkSignal>,
 }
 
@@ -644,6 +656,7 @@ impl TrunkReport {
         self.calls.clear();
         self.aliases.clear();
         self.sites.clear();
+        self.channel_freqs.clear();
         self.signals.clear();
     }
 }

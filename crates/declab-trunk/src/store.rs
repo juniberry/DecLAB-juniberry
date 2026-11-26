@@ -10,7 +10,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use declab_api::{GrantKind, TrunkAlias, TrunkGrant, TrunkIdentity, TrunkReport, TrunkSignal, TrunkStatus};
+use declab_api::{
+    GrantKind, TrunkAlias, TrunkChannelFreq, TrunkGrant, TrunkIdentity, TrunkReport, TrunkSignal,
+    TrunkStatus,
+};
 
 use crate::key::system_key;
 use crate::model::{CallEntry, SignalEntry, SystemKey, SystemRecord};
@@ -73,6 +76,10 @@ impl TrunkStore {
         for a in &report.aliases {
             self.apply_alias(a);
             touched.insert(system_key(&a.identity));
+        }
+        for c in &report.channel_freqs {
+            self.apply_channel_freq(c);
+            touched.insert(system_key(&c.identity));
         }
         for s in &report.signals {
             self.note_signal(s);
@@ -169,6 +176,11 @@ impl TrunkStore {
         } else {
             sys.radio(a.id, a.at_s).alias = a.name.clone();
         }
+    }
+
+    fn apply_channel_freq(&mut self, c: &TrunkChannelFreq) {
+        let sys = self.system(&c.identity);
+        sys.channel_map.insert(c.lpcn, c.hz);
     }
 
     /// The system for an identity, created and de-duplicated by key.
@@ -355,5 +367,21 @@ mod tests {
         assert_eq!(store.signals[0].system, SystemKey("p25-nac-293".into()));
         assert_eq!(store.signals[0].text, "grant TG 4001");
         assert_eq!(store.signals[0].raw, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn a_channel_frequency_maps_a_logical_channel() {
+        let mut store = TrunkStore::default();
+        let mut report = TrunkReport::default();
+        report.channel_freqs.push(TrunkChannelFreq {
+            identity: identity(),
+            lpcn: 77,
+            hz: 452_012_500.0,
+        });
+        store.apply(&report);
+        let sys = &store.systems[&SystemKey("p25-nac-293".into())];
+        assert_eq!(sys.resolve_channel(77), Some(452_012_500.0));
+        // Unknown channels fall back to the manual band plan.
+        assert_eq!(sys.resolve_channel(99), None);
     }
 }

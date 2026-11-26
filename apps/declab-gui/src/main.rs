@@ -48,6 +48,7 @@ mod waterfall;
 mod wheel;
 
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use declab_api::{DecoderFactory, Family, Panel};
@@ -390,6 +391,17 @@ enum Control {
     More(MoreControl),
 }
 
+/// The trunk workspace's shared state, owned by the app and passed to the
+/// deferred viewport so it renders on its own schedule (not every frame).
+struct TrunkState {
+    store: declab_trunk::TrunkStore,
+    page: trunk::TrunkPage,
+    /// The current stream time, seconds (for the live/ago columns).
+    now_s: f64,
+    dirty: bool,
+    save_due: Option<Instant>,
+}
+
 struct App {
     opts: Options,
     /// What is to be opened.
@@ -471,19 +483,15 @@ struct App {
     tv: tv::Tv,
     /// Digital voice's tabs over the right-hand box: heard, hex, LRRP, IP.
     data_tabs: data_tabs::DataTabs,
-    /// Trunk-tracking store, fed from every VFO's reports.
-    trunk: declab_trunk::TrunkStore,
-    /// The trunk workspace page's state.
-    trunk_page: trunk::TrunkPage,
-    /// The store changed since it was last written.
-    trunk_dirty: bool,
-    /// When the next debounced save is due.
-    trunk_save_due: Option<Instant>,
+    /// Trunk-tracking state, fed from every VFO's reports and shared with the
+    /// deferred trunk viewport.
+    trunk: Arc<Mutex<TrunkState>>,
     /// Grants the control channels are currently standing by, for the follow
     /// controller (pruned as their hang time passes).
     trunk_active: Vec<ActiveCall>,
-    /// The TETRA call currently focused on its control VFO: (decoder, call).
-    trunk_focus: Option<(usize, u32)>,
+    /// The TETRA call currently focused on its control VFO: (decoder, call
+    /// id, group, source).
+    trunk_focus: Option<(usize, u32, Option<u32>, Option<u32>)>,
     /// The control VFO being recorded for the focused TETRA call, if any.
     trunk_record_vid: Option<declab_engine::VfoId>,
     /// ISM devices' tabs over the right-hand box.
@@ -696,10 +704,13 @@ impl App {
                 t
             },
             data_tabs: data_tabs::DataTabs::opening_on(opts.tab),
-            trunk: declab_trunk::TrunkStore::default(),
-            trunk_page: trunk::TrunkPage::default(),
-            trunk_dirty: false,
-            trunk_save_due: None,
+            trunk: Arc::new(Mutex::new(TrunkState {
+                store: declab_trunk::TrunkStore::default(),
+                page: trunk::TrunkPage::default(),
+                now_s: 0.0,
+                dirty: false,
+                save_due: None,
+            })),
             trunk_active: Vec::new(),
             trunk_focus: None,
             trunk_record_vid: None,
@@ -928,12 +939,13 @@ impl App {
         }
         let lpcn = g.channel.lpcn?;
         let key = declab_trunk::key::system_key(&g.identity);
-        self.trunk.systems.get(&key)?.band_plan.resolve(lpcn)
+        self.trunk.lock().unwrap().store.systems.get(&key)?.resolve_channel(lpcn)
     }
 
     /// Whether a call's talkgroup (or radio) has per-call recording turned on.
     fn call_recorded(&self, call: &ActiveCall) -> bool {
-        let Some(sys) = self.trunk.systems.get(&call.system) else { return false };
+        let st = self.trunk.lock().unwrap();
+        let Some(sys) = st.store.systems.get(&call.system) else { return false };
         if let Some(g) = call.group {
             return sys.talkgroups.get(&g).is_some_and(|t| t.record);
         }
@@ -981,6 +993,53 @@ impl App {
         self.trunk_focus = None;
     }
 
+    /// Copy the currently-active and -recording talkgroup/radio ids into the
+    /// trunk page, so its tables can mark a call being heard or recorded.
+    fn refresh_trunk_recording(&mut self) {
+        use std::collections::BTreeSet;
+        let mut rec_tgs = BTreeSet::new();
+        let mut rec_radios = BTreeSet::new();
+        let mut act_tgs = BTreeSet::new();
+        let mut act_radios = BTreeSet::new();
+        for s in &self.slots {
+            if let Some(f) = &s.follow {
+                // Heard now: the follower's decoder is locked on the call.
+                let active = f.busy.elapsed() < Duration::from_millis(250);
+                if let Some(g) = f.group {
+                    if f.recording {
+                        rec_tgs.insert(g);
+                    }
+                    if active {
+                        act_tgs.insert(g);
+                    }
+                } else if let Some(u) = f.unit {
+                    if f.recording {
+                        rec_radios.insert(u);
+                    }
+                    if active {
+                        act_radios.insert(u);
+                    }
+                }
+            }
+        }
+        if self.trunk_record_vid.is_some()
+            && let Some((_, _, group, source)) = &self.trunk_focus
+        {
+            if let Some(g) = group {
+                rec_tgs.insert(*g);
+                act_tgs.insert(*g);
+            } else if let Some(s) = source {
+                rec_radios.insert(*s);
+                act_radios.insert(*s);
+            }
+        }
+        let page = &mut self.trunk.lock().unwrap().page;
+        page.recording_tgs = rec_tgs;
+        page.recording_radios = rec_radios;
+        page.active_tgs = act_tgs;
+        page.active_radios = act_radios;
+    }
+
     /// Open and close follower VFOs from the active grants, honouring each
     /// system's follow rules. This replaces the old follow-everything policy.
     fn trunk_follow(&mut self) {
@@ -1001,7 +1060,8 @@ impl App {
         for call in calls {
             // Decide from the store's rules, borrowing only to read them.
             let decided = {
-                let sys = self.trunk.systems.get(&call.system);
+                let st = self.trunk.lock().unwrap();
+                let sys = st.store.systems.get(&call.system);
                 let tg = call.group.and_then(|g| sys.and_then(|s| s.talkgroups.get(&g)));
                 let radio = call.source.and_then(|r| sys.and_then(|s| s.radios.get(&r)));
                 let rules = sys.map_or_else(declab_trunk::FollowRules::default, |s| s.rules.clone());
@@ -1046,7 +1106,7 @@ impl App {
                             self.trunk_record_vid = Some(vid);
                         }
                     }
-                    self.trunk_focus = Some((call.dec, call_id));
+                    self.trunk_focus = Some((call.dec, call_id, call.group, call.source));
                 }
                 continue;
             }
@@ -1072,9 +1132,14 @@ impl App {
                 }
                 continue;
             }
-            let sys = self.trunk.systems.get(&call.system);
-            let max = sys.map_or(4, |s| s.rules.max_followers).clamp(1, MAX_VFOS);
-            let preempt = sys.map_or(true, |s| s.rules.preempt);
+            let (max, preempt) = {
+                let st = self.trunk.lock().unwrap();
+                let sys = st.store.systems.get(&call.system);
+                (
+                    sys.map_or(4, |s| s.rules.max_followers).clamp(1, MAX_VFOS),
+                    sys.map_or(true, |s| s.rules.preempt),
+                )
+            };
             if self.slots.len() >= max {
                 let followers: Vec<declab_trunk::Follower> = self
                     .slots
@@ -1137,7 +1202,7 @@ impl App {
         }
         // A focused TETRA call whose grants have stood down: release the focus
         // and any recording on its control VFO.
-        if let Some((dec, call_id)) = self.trunk_focus {
+        if let Some((dec, call_id, _, _)) = self.trunk_focus {
             let still = self
                 .trunk_active
                 .iter()
@@ -2148,7 +2213,7 @@ impl App {
             if let Some(stem) = stem {
                 let key = declab_trunk::SystemKey(stem);
                 if let Some(sys) = declab_trunk::persist::load(&key) {
-                    self.trunk.systems.insert(sys.key.clone(), sys);
+                    self.trunk.lock().unwrap().store.systems.insert(sys.key.clone(), sys);
                 }
             }
         }
@@ -2156,12 +2221,13 @@ impl App {
 
     /// Write the changed systems' records, best effort.
     fn save_trunk(&mut self) {
-        if !self.trunk_dirty {
+        let mut st = self.trunk.lock().unwrap();
+        if !st.dirty {
             return;
         }
-        self.trunk_dirty = false;
-        self.trunk_save_due = None;
-        for sys in self.trunk.systems.values() {
+        st.dirty = false;
+        st.save_due = None;
+        for sys in st.store.systems.values() {
             let _ = declab_trunk::persist::save(sys);
         }
     }
@@ -2298,9 +2364,12 @@ impl App {
         // Trunk reports from every VFO: fold them into the store and flag a
         // debounced save.
         for (vid, report) in h.take_all_trunk() {
-            if !self.trunk.apply(&report).is_empty() {
-                self.trunk_dirty = true;
-                self.trunk_save_due.get_or_insert_with(|| Instant::now() + Duration::from_secs(2));
+            {
+                let mut st = self.trunk.lock().unwrap();
+                if !st.store.apply(&report).is_empty() {
+                    st.dirty = true;
+                    st.save_due.get_or_insert_with(|| Instant::now() + Duration::from_secs(2));
+                }
             }
             let dec = self.slots.iter().find(|s| s.vid == Some(vid)).map(|s| s.dec);
             for g in &report.grants {
@@ -2614,7 +2683,8 @@ impl App {
                     ui.label(RichText::new("or middle-click the band").size(12.0).color(Color32::GRAY));
                     ui.add_space(12.0);
                     if ui.button("Trunking").clicked() {
-                        self.trunk_page.open = !self.trunk_page.open;
+                        let mut st = self.trunk.lock().unwrap();
+                        st.page.open = !st.page.open;
                     }
                     if ui.button("Settings").clicked() {
                         self.settings_open = !self.settings_open;
@@ -2780,8 +2850,13 @@ impl eframe::App for App {
         };
         self.poll();
         self.trunk_follow();
-        if self.trunk_dirty && self.trunk_save_due.is_some_and(|t| Instant::now() >= t) {
-            self.save_trunk();
+        self.refresh_trunk_recording();
+        {
+            let st = self.trunk.lock().unwrap();
+            if st.dirty && st.save_due.is_some_and(|t| Instant::now() >= t) {
+                drop(st);
+                self.save_trunk();
+            }
         }
         self.step_optimiser();
         lap(0, &mut self.frame_cost);
@@ -3118,33 +3193,43 @@ impl eframe::App for App {
         }
 
         // The trunk-tracking workspace, its own native window so it can move
-        // independently of the main window.
-        if self.trunk_page.open {
-            let now_s = self.stats.samples as f64 / self.stats.sample_rate.max(1.0);
-            let mut close = false;
-            let mut dirty = false;
-            let mut close_requested = false;
-            ctx.show_viewport_immediate(
-                egui::ViewportId::from_hash_of("trunk"),
-                egui::ViewportBuilder::default()
-                    .with_title("DecLAB · Trunking")
-                    .with_inner_size([780.0, 520.0])
-                    .with_min_inner_size([360.0, 300.0])
-                    .with_resizable(true)
-                    .with_transparent(false),
-                |ui, _class| {
-                    close_requested = ui.ctx().input(|i| i.viewport().close_requested());
-                    egui::CentralPanel::default().show(ui, |ui| {
-                        let r = self.trunk_page.show(ui, &mut self.trunk, now_s);
-                        close = r.0;
-                        dirty = r.1;
-                    });
-                },
-            );
-            self.trunk_page.open = !close && !close_requested;
-            if dirty {
-                self.trunk_dirty = true;
-                self.trunk_save_due.get_or_insert_with(|| Instant::now() + Duration::from_secs(2));
+        // independently of the main window. Rendered as a deferred viewport so
+        // it repaints on its own schedule, not every main-window frame.
+        {
+            let trunk = self.trunk.clone();
+            let open = {
+                let mut st = self.trunk.lock().unwrap();
+                st.now_s = self.stats.samples as f64 / self.stats.sample_rate.max(1.0);
+                st.page.open
+            };
+            if open {
+                ctx.show_viewport_deferred(
+                    egui::ViewportId::from_hash_of("trunk"),
+                    egui::ViewportBuilder::default()
+                        .with_title("DecLAB · Trunking")
+                        .with_inner_size([780.0, 520.0])
+                        .with_min_inner_size([360.0, 300.0])
+                        .with_resizable(true)
+                        .with_transparent(false),
+                    move |ui, _class| {
+                        let mut st = trunk.lock().unwrap();
+                        let close_requested = ui.ctx().input(|i| i.viewport().close_requested());
+                        egui::CentralPanel::default().show(ui, |ui| {
+                            let TrunkState { store, page, now_s, dirty, save_due, .. } = &mut *st;
+                            let r = page.show(ui, store, *now_s);
+                            if r.0 || close_requested {
+                                page.open = false;
+                            }
+                            if r.1 {
+                                *dirty = true;
+                                save_due.get_or_insert_with(|| Instant::now() + Duration::from_secs(2));
+                            }
+                        });
+                        // The data changes at the control channel's rate, so
+                        // repaint at a low cadence rather than every frame.
+                        ui.ctx().request_repaint_after(Duration::from_millis(250));
+                    },
+                );
             }
         }
 

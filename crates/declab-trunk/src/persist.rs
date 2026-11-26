@@ -130,6 +130,15 @@ pub fn load(key: &SystemKey) -> Option<SystemRecord> {
                 let r = sys.radios.entry(id).or_insert_with(|| RadioRecord { id, ..RadioRecord::default() });
                 fill_radio(r, field, &pairs);
             }
+            (Some("chan"), Some(lpcn)) => {
+                if let (Some(field), Some(v)) = (parts.next(), pairs.iter().rev().find(|(kk, _)| kk == k).map(|(_, v)| v.clone())) {
+                    if field == "hz" && let Some(lpcn) = lpcn.parse::<u16>().ok() {
+                        if let Ok(hz) = v.parse::<f64>() {
+                            sys.channel_map.insert(lpcn, hz);
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -209,6 +218,9 @@ pub fn save(sys: &SystemRecord) -> std::io::Result<()> {
     put(&mut out, "rule.preempt", if sys.rules.preempt { "1" } else { "0" });
     put(&mut out, "band.base_hz", &format!("{:.0}", sys.band_plan.base_hz));
     put(&mut out, "band.step_hz", &format!("{:.0}", sys.band_plan.step_hz));
+    for (lpcn, hz) in &sys.channel_map {
+        put(&mut out, &format!("chan.{lpcn}.hz"), &format!("{hz:.0}"));
+    }
     for (id, tg) in &sys.talkgroups {
         put(&mut out, &format!("talkgroup.{id}.name"), &tg.name);
         put(&mut out, &format!("talkgroup.{id}.alias"), &tg.alias);

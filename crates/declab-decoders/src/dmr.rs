@@ -20,12 +20,12 @@ use crate::heard::{HeardList, LastCall};
 
 use declab_api::{
     Audio, Block, Card, DataPacket, Decoder, DecoderFactory, DecoderInfo, Family, Gauge, GrantKind,
-    InputSpec, Iq, Location, Lock, Sink, TrunkChannel, TrunkGrant, TrunkIdentity, TrunkProtocol,
-    TrunkSignal, TrunkStatus,
+    InputSpec, Iq, Location, Lock, Sink, TrunkChannel, TrunkChannelFreq, TrunkGrant, TrunkIdentity,
+    TrunkProtocol, TrunkSignal, TrunkStatus,
 };
 use declab_pmr::dmr::data::Packet;
 use declab_pmr::dmr::lrrp::{self, Lrrp};
-use declab_pmr::dmr::pdu::{Csbk, FullLc, GrantKind as DmrGrantKind, ShortLc, SysCode};
+use declab_pmr::dmr::pdu::{Csbk, FullLc, GrantKind as DmrGrantKind, ShortLc, SysCode, field};
 use declab_pmr::dmr::receiver::{RATE, SNR_GATE_DB};
 use declab_pmr::dmr::{Event, Receiver, Source};
 use declab_pmr::fsk4::Detector;
@@ -224,6 +224,21 @@ fn grant_kind(k: DmrGrantKind) -> GrantKind {
         TalkgroupData | TalkgroupDataMulti => GrantKind::GroupData,
         PrivateData | DuplexPrivateData | PrivateDataMulti => GrantKind::PrivateData,
     }
+}
+
+/// A Chan_Freq announcement (type 5): the header names the LPCN and the
+/// continuation block carries the absolute downlink frequency (125 Hz steps).
+fn chan_freq(header: &[u8; 10], last: &[u8; 10]) -> Option<(u16, f64)> {
+    if let Csbk::Bcast { ann: 5, parms2, .. } = Csbk::parse(header) {
+        let lpcn = (parms2 & 0x0fff) as u16;
+        if lpcn == 0 || lpcn == 0x0fff {
+            return None;
+        }
+        let rx_mhz = field(last, 57, 10);
+        let rx_frac = field(last, 67, 13);
+        return Some((lpcn, rx_mhz as f64 * 1e6 + rx_frac as f64 * 125.0));
+    }
+    None
 }
 
 impl Dmr {
@@ -560,10 +575,17 @@ impl Dmr {
                 Event::Data {
                     slot, data_type, ..
                 } => out.log(format!("{}: data burst {data_type:?}", slot_name(slot))),
-                Event::Mbc { slot, header, .. } => {
+                Event::Mbc { slot, header, last, .. } => {
                     // Its first block is a CSBK: opcode, then FID.
                     self.kind.fid(header[1], Some(header[0] & 0x3f));
                     out.log(format!("{}: MBC {}", slot_name(slot), Csbk::parse(&header)));
+                    if let Some((lpcn, hz)) = chan_freq(&header, &last) {
+                        out.trunk.channel_freqs.push(TrunkChannelFreq {
+                            identity: self.identity(),
+                            lpcn,
+                            hz,
+                        });
+                    }
                 }
                 Event::Idle { .. } | Event::DataHeader { .. } => {}
                 Event::Packet { slot, packet } => self.packet(slot, &packet, out),
@@ -785,7 +807,7 @@ fn location(l: &Lrrp, at_s: f64, channel: &str, src: u32) -> Location {
 mod tests {
     use super::*;
     use declab_api::Tuning;
-    use declab_pmr::dmr::pdu::{GrantKind, ServiceOptions, SysCode};
+    use declab_pmr::dmr::pdu::{GrantKind, ServiceOptions, SysCode, put};
     use declab_pmr::dmr::sim::{self, Repeater};
 
     #[test]
@@ -885,5 +907,27 @@ mod tests {
         assert_eq!(sound.len(), 18 * 960);
         assert!(sound.iter().all(|x| x.is_finite()));
         assert!(sound.iter().any(|x| x.abs() > 1e-3));
+    }
+
+    #[test]
+    fn decodes_a_chan_freq_announcement() {
+        let csbk = Csbk::Bcast {
+            ann: 5,
+            parms1: 0,
+            reg: false,
+            backoff: 0,
+            syscode: SysCode(0),
+            parms2: 77,
+        };
+        let header = csbk.to_bytes();
+        let mut last = [0u8; 10];
+        put(&mut last, 57, 10, 452); // RX integer MHz
+        put(&mut last, 67, 13, 100); // RX fraction, 125 Hz steps → 12.5 kHz
+        let (lpcn, hz) = chan_freq(&header, &last).expect("a Chan_Freq MBC decodes");
+        assert_eq!(lpcn, 77);
+        assert_eq!(hz, 452_012_500.0);
+        // A non-Chan_Freq announcement decodes to nothing.
+        let other = Csbk::Bcast { ann: 6, parms1: 0, reg: false, backoff: 0, syscode: SysCode(0), parms2: 77 }.to_bytes();
+        assert!(chan_freq(&other, &last).is_none());
     }
 }

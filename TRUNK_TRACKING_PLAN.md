@@ -52,11 +52,11 @@ Decisions confirmed by the user:
   control decoder (which marks the focused call in its heard list and mutes
   every other timeslot) instead of opening a VFO, and a followed/recorded call
   is written to a WAV on the control VFO.
-- **M3 (DMR Tier III)** — emission done, follow partial. Grants
-  (LPCN/slot, group/private, source, emergency) and control-channel status
-  (SysCode net/site + colour code) emit. A manual per-system band plan
-  (base + step, edited in the header) resolves LPCN→Hz so DMR grants can be
-  followed; automatic discovery of the plan from `Chan_Freq` remains.
+- **M3 (DMR Tier III)** — done. Grants (LPCN/slot, group/private, source,
+  emergency) and control-channel status (SysCode net/site + colour code)
+  emit. `Chan_Freq` (C_BCAST announcement 5 plus its MBC continuation) is
+  decoded into a per-channel LPCN→frequency map, which resolves grants
+  automatically; a manual base+step plan remains as the fallback.
 - **M2 (full UX)** — done. Inline name editing (with OTA-alias hint), a
   free-text search over talkgroups/radios (also tags and notes), a
   user-resizable name column (drag the ⇔ handle, width persisted per system
@@ -68,11 +68,11 @@ Decisions confirmed by the user:
 - **Controller extraction** — done. `declab-trunk/src/controller.rs`:
   `choose_victim` (priority preemption) and `stale` (hang), used by the GUI,
   with tests.
-- **Tests** — `declab-trunk` (20): store ingest, key, rules, persistence,
+- **Tests** — `declab-trunk` (21): store ingest, key, rules, persistence,
   controller, multi-protocol isolation, history dedup, CSV round-trip,
-  band plan, signalling log. `declab-decoders` (38): P25 grant,
-  TETRA status/grant/focus, DMR grant, voice-adapter merge. `declab-engine`
-  (3): trunk queue end-to-end. `declab-gui` (46).
+  band plan, signalling log, channel map. `declab-decoders` (40): P25 grant,
+  TETRA status/grant/focus, DMR grant/Chan_Freq, voice-adapter merge.
+  `declab-engine` (3): trunk queue end-to-end. `declab-gui` (46).
 - **Lifecycle/UI** — no popup on new-system discovery (the `announced` flag
   is kept for the store but nothing is shown); `stop()` clears the follow
   controller's active grants; `on_exit` saves trunk records; the trunk
@@ -88,8 +88,7 @@ Decisions confirmed by the user:
   grants, aliases and control-channel signalling) as it arrives, for headless
   control-channel monitoring.
 
-Remaining: M2.5 P25 phase 2 LCCH, M3 DMR `Chan_Freq` discovery,
-M4 NXDN CAC, M6 polish (OTA aliases).
+Remaining: M2.5 P25 phase 2 LCCH, M4 NXDN CAC, M6 polish (OTA aliases).
 
 ## 1. Goal
 

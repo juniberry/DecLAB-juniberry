@@ -217,6 +217,7 @@ impl Decoder for Voice {
             out.trunk.calls.append(&mut t.calls);
             out.trunk.aliases.append(&mut t.aliases);
             out.trunk.sites.append(&mut t.sites);
+            out.trunk.channel_freqs.append(&mut t.channel_freqs);
             out.trunk.signals.append(&mut t.signals);
             if out.trunk.status.is_none() {
                 out.trunk.status = t.status.take();

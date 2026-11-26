@@ -201,6 +201,8 @@ pub struct SystemRecord {
     pub rules: FollowRules,
     /// The LPCN→frequency plan for resolving channel numbers (DMR Tier III).
     pub band_plan: BandPlan,
+    /// Per-channel frequencies announced by the network (DMR `Chan_Freq`).
+    pub channel_map: BTreeMap<u16, f64>,
     /// The width of the name column in the trunk page, points (adjustable).
     pub name_width: f32,
     pub talkgroups: BTreeMap<u32, TalkgroupRecord>,
@@ -218,6 +220,15 @@ impl SystemRecord {
     pub fn radio(&mut self, id: u32, now: f64) -> &mut RadioRecord {
         self.touch(now);
         self.radios.entry(id).or_insert_with(|| RadioRecord { id, first_seen: now, ..RadioRecord::default() })
+    }
+
+    /// Resolve a logical channel number to a frequency: an announced
+    /// per-channel mapping first, else the manual linear band plan.
+    pub fn resolve_channel(&self, lpcn: u16) -> Option<f64> {
+        if let Some(hz) = self.channel_map.get(&lpcn) {
+            return Some(*hz);
+        }
+        self.band_plan.resolve(lpcn)
     }
 
     fn touch(&mut self, now: f64) {

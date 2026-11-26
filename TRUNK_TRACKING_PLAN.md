@@ -73,7 +73,7 @@ Decisions confirmed by the user:
   with tests.
 - **Tests** — `declab-trunk` (21): store ingest, key, rules, persistence,
   controller, multi-protocol isolation, history dedup, CSV round-trip,
-  band plan, signalling log, channel map. `declab-decoders` (41): P25 grant,
+  band plan, signalling log, channel map. `declab-decoders` (44): P25 grant,
   TETRA status/grant/focus, DMR grant/Chan_Freq, NXDN CAC status/grant,
   voice-adapter merge.
   `declab-engine` (3): trunk queue end-to-end. `declab-gui` (46).
@@ -122,11 +122,13 @@ full-rate voice. A real Type C capture exists —
 `captures/NXDN_422.213MHz_10Msps.cs8`, a live 422.213 MHz Type C system —
 but the CAC message layouts have not been checked against it yet (the CRC
 scheme in particular comes from one open implementation). First task for
-the next agent: decode it (`declab-gui captures/NXDN_422.213MHz_10Msps.cs8
---rate 10000000 --freq 422.213M --chan 422.213M`, or the `nxdn_file`
-example at 24 kS/s after decimating) and confirm SRV_INFO/SITE_INFO/
-CCH_INFO/VCALL_ASSGN come out with plausible values, CRCs passing, before
-trusting the air-path layouts. On that same system live (2026-11-25):
+the next agent: decode it in the GUI (`cargo run --release -p declab-gui --
+captures/NXDN_422.213MHz_10Msps.cs8 --rate 10000000 --freq 422.213M
+--chan 422.213M --decoder voice`, the digital-voice mode detection takes
+it from there) and confirm SRV_INFO/SITE_INFO/CCH_INFO/VCALL_ASSGN come
+out with plausible values, CRCs passing, before trusting the air-path
+layouts. The card's "CAC messages" and "CRC fails" counters tell whether
+the channel coder agrees with the air. On that same system live (2026-11-25):
 channel-number grants reach the trunk store as `lpcn`; the follow works
 once the system's band plan (base + step) is entered in the workspace
 header — following after the band-plan entry has **not** been confirmed on

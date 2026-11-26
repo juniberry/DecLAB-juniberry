@@ -1615,7 +1615,7 @@ protocol-agnostic trunk store and a rules-driven follow controller.
   that logs repeating "private call" TDULCs at rho = 1.00 is a *real*
   idle/hangtime phase 1 carrier of a mixed-phase system, not a phase 2
   misread — do not "fix" that decode.
-- **Tests** — `declab-trunk` 21, `declab-decoders` 45, `declab-engine` 3,
+- **Tests** — `declab-trunk` 21, `declab-decoders` 44, `declab-engine` 3,
   `declab-gui` 47. Remaining: verifying the NXDN Type C air path on the
   real capture (above), P25 Motorola talker alias and DMR talker
   alias (M6; the P25 reference is collected in
